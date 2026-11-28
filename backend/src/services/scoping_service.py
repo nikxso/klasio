@@ -1,11 +1,12 @@
 from datetime import date, datetime, timezone
 from typing import List, Optional, Tuple
 import uuid
-from sqlalchemy import select, and_, or_
+from sqlalchemy import case, func, select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.core.exceptions import OutOfScopeError, EntityNotFoundError, ConflictError
+from src.models.access_control import InstitutionMembership, MembershipStatus
 from src.models.academic import AcademicTerm, ClassSection, Subject
 from src.models.assignment import TeachingAssignment, SubstituteDelegation, DelegationStatus
 from src.models.attendance import (
@@ -15,7 +16,7 @@ from src.models.attendance import (
     AttendanceSessionStatus,
     AttendanceStatus,
 )
-from src.models.user import User, UserRole
+from src.models.user import AccountStatus, User, UserRole
 from src.schemas.assignment import (
     CreateDelegationRequest,
     DelegationDetails,
@@ -28,50 +29,83 @@ class ScopingService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def get_permitted_assignment_ids(self, user: User) -> List[uuid.UUID]:
+    async def get_permitted_assignment_ids(
+        self,
+        user: User,
+        institution_id: Optional[uuid.UUID] = None,
+    ) -> List[uuid.UUID]:
         """
-        Return all teaching assignment IDs that the user is authorized to review or manage.
-        If user is ADMIN: returns all active teaching assignment IDs.
-        If user is FACULTY: returns IDs of:
-          - Direct teaching assignments owned by faculty (where faculty_user_id == user.id)
-          - Active substitute delegations where substitute_faculty_user_id == user.id
-          - Teaching assignments for sessions conducted by this faculty
+        Return all teaching assignment IDs within the active institution that the user
+        is authorized to review or manage.
+        - ADMIN: returns all active teaching assignment IDs in the active institution.
+        - FACULTY: returns direct active assignments and date-valid active substitute delegations
+          within the active institution.
         """
+        inst_id = institution_id
+        if inst_id is None:
+            inst_id = (
+                await self.db.execute(
+                    select(InstitutionMembership.institution_id).where(
+                        and_(
+                            InstitutionMembership.user_id == user.id,
+                            InstitutionMembership.status == MembershipStatus.ACTIVE,
+                        )
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+        if inst_id is None:
+            return []
+
         if user.role == UserRole.ADMIN:
-            stmt = select(TeachingAssignment.id).where(TeachingAssignment.is_active == True)
+            stmt = (
+                select(TeachingAssignment.id)
+                .join(ClassSection, TeachingAssignment.class_section_id == ClassSection.id)
+                .where(
+                    and_(
+                        TeachingAssignment.is_active == True,
+                        ClassSection.institution_id == inst_id,
+                    )
+                )
+            )
             res = await self.db.execute(stmt)
             return list(res.scalars().all())
 
         assignment_ids = set()
+        today = date.today()
 
-        # 1. Direct assignments
-        direct_stmt = select(TeachingAssignment.id).where(
-            and_(
-                TeachingAssignment.faculty_user_id == user.id,
-                TeachingAssignment.is_active == True,
+        # 1. Direct assignments within institution
+        direct_stmt = (
+            select(TeachingAssignment.id)
+            .join(ClassSection, TeachingAssignment.class_section_id == ClassSection.id)
+            .where(
+                and_(
+                    TeachingAssignment.faculty_user_id == user.id,
+                    TeachingAssignment.is_active == True,
+                    ClassSection.institution_id == inst_id,
+                )
             )
         )
         direct_res = await self.db.execute(direct_stmt)
         for aid in direct_res.scalars().all():
             assignment_ids.add(aid)
 
-        # 2. Active delegations
-        deleg_stmt = select(SubstituteDelegation.teaching_assignment_id).where(
-            and_(
-                SubstituteDelegation.substitute_faculty_user_id == user.id,
-                SubstituteDelegation.status == DelegationStatus.ACTIVE,
+        # 2. Active, date-valid substitute delegations within institution
+        deleg_stmt = (
+            select(SubstituteDelegation.teaching_assignment_id)
+            .join(TeachingAssignment, SubstituteDelegation.teaching_assignment_id == TeachingAssignment.id)
+            .join(ClassSection, TeachingAssignment.class_section_id == ClassSection.id)
+            .where(
+                and_(
+                    SubstituteDelegation.substitute_faculty_user_id == user.id,
+                    SubstituteDelegation.status == DelegationStatus.ACTIVE,
+                    SubstituteDelegation.start_date <= today,
+                    SubstituteDelegation.end_date >= today,
+                    ClassSection.institution_id == inst_id,
+                )
             )
         )
         deleg_res = await self.db.execute(deleg_stmt)
         for aid in deleg_res.scalars().all():
-            assignment_ids.add(aid)
-
-        # 3. Sessions conducted by this faculty
-        sess_stmt = select(AttendanceSession.teaching_assignment_id).where(
-            AttendanceSession.conducting_faculty_user_id == user.id
-        )
-        sess_res = await self.db.execute(sess_stmt)
-        for aid in sess_res.scalars().all():
             assignment_ids.add(aid)
 
         return list(assignment_ids)
@@ -135,12 +169,15 @@ class ScopingService:
                 continue
             valid_delegations.append(delg)
 
-        # 3. Compute real dynamic attendance stats per teaching assignment
+        # 3. Compute real dynamic attendance stats per teaching assignment in aggregated SQL
         all_ta_ids = [ta.id for ta in direct_assignments] + [d.teaching_assignment.id for d in valid_delegations]
         ta_stats = {}
         if all_ta_ids:
-            sess_stmt = (
-                select(AttendanceSession)
+            held_stmt = (
+                select(
+                    AttendanceSession.teaching_assignment_id,
+                    func.count(AttendanceSession.id).label("held_count"),
+                )
                 .where(
                     and_(
                         AttendanceSession.teaching_assignment_id.in_(all_ta_ids),
@@ -148,29 +185,51 @@ class ScopingService:
                         AttendanceSession.session_status == AttendanceSessionStatus.FINALIZED,
                     )
                 )
+                .group_by(AttendanceSession.teaching_assignment_id)
             )
-            sess_res = await self.db.execute(sess_stmt)
-            sessions = sess_res.scalars().all()
+            held_map = {
+                row.teaching_assignment_id: int(row.held_count or 0)
+                for row in (await self.db.execute(held_stmt)).all()
+            }
 
-            ta_session_map = {}
-            for s in sessions:
-                ta_session_map.setdefault(s.teaching_assignment_id, []).append(s)
+            rec_agg_stmt = (
+                select(
+                    AttendanceSession.teaching_assignment_id,
+                    func.count(AttendanceRecord.id).label("tot_rec"),
+                    func.sum(
+                        case(
+                            (
+                                AttendanceRecord.attendance_status.in_(
+                                    [AttendanceStatus.PRESENT, AttendanceStatus.EXCUSED]
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("att_rec"),
+                )
+                .join(
+                    AttendanceRecord,
+                    AttendanceRecord.attendance_session_id == AttendanceSession.id,
+                )
+                .where(
+                    and_(
+                        AttendanceSession.teaching_assignment_id.in_(all_ta_ids),
+                        AttendanceSession.applicability_status == SessionApplicability.COUNTED,
+                        AttendanceSession.session_status == AttendanceSessionStatus.FINALIZED,
+                    )
+                )
+                .group_by(AttendanceSession.teaching_assignment_id)
+            )
+            rec_map = {
+                row.teaching_assignment_id: (int(row.tot_rec or 0), int(row.att_rec or 0))
+                for row in (await self.db.execute(rec_agg_stmt)).all()
+            }
 
             for ta_id in all_ta_ids:
-                s_list = ta_session_map.get(ta_id, [])
-                held = len(s_list)
+                held = held_map.get(ta_id, 0)
                 if held > 0:
-                    s_ids = [s.id for s in s_list]
-                    rec_stmt = select(AttendanceRecord).where(
-                        AttendanceRecord.attendance_session_id.in_(s_ids)
-                    )
-                    rec_res = await self.db.execute(rec_stmt)
-                    records = rec_res.scalars().all()
-                    tot_rec = len(records)
-                    att_rec = sum(
-                        1 for r in records
-                        if r.attendance_status in (AttendanceStatus.PRESENT, AttendanceStatus.EXCUSED)
-                    )
+                    tot_rec, att_rec = rec_map.get(ta_id, (0, 0))
                     avg = round((att_rec / tot_rec) * 100.0, 1) if tot_rec > 0 else None
                     ta_stats[ta_id] = (held, avg)
                 else:
@@ -278,15 +337,25 @@ class ScopingService:
         payload: CreateDelegationRequest,
     ) -> SubstituteDelegation:
         """
-        Create a direct substitute faculty delegation with immediate activation (FR-011, FR-012).
-        Enforces non-subdelegation (FR-014) and blocks self-delegation.
+        Create a substitute faculty delegation (FR-011, FR-012).
+        Enforces date window validity, active same-institution substitute faculty membership,
+        non-subdelegation (FR-014), and blocks self-delegation.
         """
-        stmt = select(TeachingAssignment).where(TeachingAssignment.id == teaching_assignment_id)
+        if payload.end_date < payload.start_date:
+            raise ConflictError("Delegation end_date must be on or after start_date")
+
+        stmt = (
+            select(TeachingAssignment)
+            .options(selectinload(TeachingAssignment.class_section))
+            .where(TeachingAssignment.id == teaching_assignment_id)
+        )
         res = await self.db.execute(stmt)
         assignment = res.scalar_one_or_none()
 
         if not assignment:
             raise EntityNotFoundError(f"Teaching assignment {teaching_assignment_id} not found")
+
+        inst_id = assignment.class_section.institution_id
 
         # 1. Invariant: Only permanent assigned faculty or Admin can delegate
         if delegating_user.role != UserRole.ADMIN and assignment.faculty_user_id != delegating_user.id:
@@ -307,7 +376,34 @@ class ScopingService:
         if payload.substitute_faculty_user_id == assignment.faculty_user_id:
             raise ConflictError("Substitute faculty cannot equal regular assigned faculty")
 
-        # 3. Create active delegation
+        # 3. Validate substitute faculty existence, active status, role, and same-institution active membership
+        sub_user = (
+            await self.db.execute(select(User).where(User.id == payload.substitute_faculty_user_id))
+        ).scalar_one_or_none()
+        if not sub_user:
+            raise EntityNotFoundError(f"Substitute faculty user {payload.substitute_faculty_user_id} not found")
+        if sub_user.account_status != AccountStatus.ACTIVE:
+            raise OutOfScopeError("Substitute faculty account is not ACTIVE")
+        if sub_user.role == UserRole.STUDENT:
+            raise OutOfScopeError("Students cannot be assigned as substitute faculty")
+
+        sub_membership = (
+            await self.db.execute(
+                select(InstitutionMembership).where(
+                    and_(
+                        InstitutionMembership.user_id == sub_user.id,
+                        InstitutionMembership.institution_id == inst_id,
+                        InstitutionMembership.status == MembershipStatus.ACTIVE,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if not sub_membership:
+            raise OutOfScopeError(
+                "Substitute faculty does not hold an active membership in the assignment's institution"
+            )
+
+        # 4. Create active delegation
         delegation = SubstituteDelegation(
             teaching_assignment_id=teaching_assignment_id,
             regular_faculty_user_id=assignment.faculty_user_id,

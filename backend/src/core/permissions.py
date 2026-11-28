@@ -1,6 +1,8 @@
 """Role and authorization scoping dependency guards implementing Institutional Access Control v1."""
 
-from typing import Callable, List, Optional, Tuple
+from datetime import datetime, timezone
+import logging
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -12,7 +14,7 @@ from src.config import get_settings
 from src.core.exceptions import AuthenticationError, UnauthorizedRoleError
 from src.core.security import decode_access_token
 from src.database import get_db_session
-from src.models.user import AccountStatus, User, UserRole
+from src.models.user import AccountStatus, RevokedToken, User, UserRole
 from src.models.access_control import (
     DEFAULT_INSTITUTION_ID,
     Institution,
@@ -31,6 +33,7 @@ from src.models.access_control import (
 )
 from src.services.authorization_evaluator import AuthorizationEvaluator, LEGACY_PERMISSION_MAP
 
+logger = logging.getLogger("klasio.auth.permissions")
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth")
 
 
@@ -38,7 +41,7 @@ async def get_current_user(
     auth_header: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db_session),
 ) -> User:
-    """Validate bearer token and resolve active User entity."""
+    """Validate bearer token, revocation status, token_version, and resolve active User entity."""
     if not auth_header:
         raise AuthenticationError("Authorization header missing", {"header": "Authorization"})
 
@@ -60,6 +63,18 @@ async def get_current_user(
     if user.account_status != AccountStatus.ACTIVE:
         raise AuthenticationError(f"User account is {user.account_status}")
 
+    token_tv = claims.get("tv")
+    if token_tv is not None and token_tv != user.token_version:
+        raise AuthenticationError("Access token has been invalidated", {"error": "token_invalidated"})
+
+    jti = claims.get("jti")
+    if jti:
+        revoked = (
+            await db.execute(select(RevokedToken.jti).where(RevokedToken.jti == str(jti)))
+        ).scalar_one_or_none()
+        if revoked:
+            raise AuthenticationError("Access token has been revoked", {"error": "token_revoked"})
+
     return user
 
 
@@ -68,23 +83,27 @@ async def resolve_tenant_and_membership(
     user: User,
     db: AsyncSession,
 ) -> Tuple[uuid.UUID, InstitutionMembership]:
-    """Resolve active institution context and ensure valid membership."""
+    """Resolve active institution context and ensure valid ACTIVE membership (fail-closed)."""
     hdr_inst = request.headers.get("X-Institution-ID") if request and hasattr(request, "headers") else None
 
     if hdr_inst:
         try:
             inst_candidate = uuid.UUID(hdr_inst)
-            mem_stmt = select(InstitutionMembership).where(
-                InstitutionMembership.user_id == user.id,
-                InstitutionMembership.institution_id == inst_candidate,
-                InstitutionMembership.status == MembershipStatus.ACTIVE,
+        except (ValueError, TypeError) as e:
+            raise UnauthorizedRoleError("Malformed X-Institution-ID header") from e
+
+        mem_stmt = select(InstitutionMembership).where(
+            InstitutionMembership.user_id == user.id,
+            InstitutionMembership.institution_id == inst_candidate,
+            InstitutionMembership.status == MembershipStatus.ACTIVE,
+        )
+        res = await db.execute(mem_stmt)
+        membership = res.scalar_one_or_none()
+        if not membership:
+            raise UnauthorizedRoleError(
+                f"User does not hold an active membership in institution '{inst_candidate}'"
             )
-            res = await db.execute(mem_stmt)
-            membership = res.scalar_one_or_none()
-            if membership:
-                return inst_candidate, membership
-        except (ValueError, TypeError):
-            pass
+        return inst_candidate, membership
 
     # Discover active memberships for current user
     mem_stmt = select(InstitutionMembership).where(
@@ -95,132 +114,85 @@ async def resolve_tenant_and_membership(
     if memberships:
         return memberships[0].institution_id, memberships[0]
 
-    # Provision membership in default institution if none exists
-    inst_res = await db.execute(select(Institution).limit(1))
-    inst = inst_res.scalar_one_or_none()
-    if not inst:
-        inst = Institution(
-            id=uuid.UUID(DEFAULT_INSTITUTION_ID),
-            code="KLASIO_MAIN",
-            name="Klasio Institute of Technology",
-            status=InstitutionStatus.ACTIVE,
-        )
-        db.add(inst)
-        await db.flush()
-
-    membership = InstitutionMembership(
-        institution_id=inst.id,
-        user_id=user.id,
-        status=MembershipStatus.ACTIVE,
-    )
-    db.add(membership)
-    await db.flush()
-    return inst.id, membership
+    raise UnauthorizedRoleError("User has no active institution membership")
 
 
-async def ensure_legacy_role_mapping(
-    user: User,
-    membership: InstitutionMembership,
-    db: AsyncSession,
-) -> None:
-    """Compatibility provisioner: map unassigned legacy accounts to canonical role templates."""
-    stmt = (
-        select(RoleAssignment.id)
-        .where(
-            RoleAssignment.membership_id == membership.id,
-            RoleAssignment.status == AssignmentStatus.ACTIVE,
-        )
-    )
-    existing_ids = (await db.execute(stmt)).scalars().all()
-    if existing_ids:
-        # Ensure at least one active assignment for legacy ADMIN/FACULTY/STUDENT has an explicit scope
-        scope_check = (
-            select(RoleAssignmentScope.id)
-            .where(RoleAssignmentScope.role_assignment_id.in_(existing_ids))
-            .limit(1)
-        )
-        if (await db.execute(scope_check)).scalar_one_or_none():
-            return
-        if user.role == UserRole.ADMIN:
-            for aid in existing_ids:
-                db.add(
-                    RoleAssignmentScope(
-                        role_assignment_id=aid,
-                        institution_id=membership.institution_id,
-                        scope_type=RoleScopeType.INSTITUTION,
-                    )
-                )
-            await db.flush()
-        return
-
-    target_code = "STUDENT"
-    if user.role == UserRole.ADMIN:
-        target_code = "CENTRAL_INSTITUTION_ADMIN"
-    elif user.role == UserRole.FACULTY:
-        target_code = "FACULTY"
-    elif user.role == UserRole.STUDENT:
-        target_code = "STUDENT"
-
-    tpl_stmt = select(RoleTemplate).where(RoleTemplate.code == target_code)
-    tpl = (await db.execute(tpl_stmt)).scalar_one_or_none()
-    if not tpl:
-        return
-
-    assignment = RoleAssignment(
-        institution_id=membership.institution_id,
-        membership_id=membership.id,
-        role_template_id=tpl.id,
-        status=AssignmentStatus.ACTIVE,
-        reason="Automated migration backfill from legacy account category",
-    )
-    db.add(assignment)
-    await db.flush()
-
-    scope = RoleAssignmentScope(
-        role_assignment_id=assignment.id,
-        institution_id=membership.institution_id,
-        scope_type=RoleScopeType.INSTITUTION,
-    )
-    db.add(scope)
-    await db.flush()
+_RESOURCE_PARAM_MAP: List[Tuple[str, str]] = [
+    ("teaching_assignment_id", "TEACHING_ASSIGNMENT"),
+    ("session_id", "ATTENDANCE_SESSION"),
+    ("delegation_id", "DELEGATION"),
+    ("request_id", "STUDENT_ATTENDANCE_REQUEST"),
+    ("class_section_id", "CLASS_SECTION"),
+    ("section_id", "CLASS_SECTION"),
+    ("department_id", "DEPARTMENT"),
+    ("campus_id", "CAMPUS"),
+    ("student_id", "STUDENT"),
+    ("student_user_id", "STUDENT"),
+]
 
 
-def extract_target_resource(
-    request: Request,
+def _extract_uuid_from_mapping(mapping: Any, key: str) -> Tuple[bool, Optional[uuid.UUID]]:
+    if not mapping or key not in mapping:
+        return False, None
+    try:
+        return True, uuid.UUID(str(mapping[key]))
+    except (ValueError, TypeError):
+        return True, None
+
+
+async def extract_target_resource(
+    request: Optional[Request],
     resource_type: Optional[str] = None,
     resource_param: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[uuid.UUID]]:
-    """Resolve target resource type and UUID from path parameters."""
-    if not request or not hasattr(request, "path_params"):
+    """Resolve target resource type and UUID from path params, query params, or JSON body."""
+    if not request:
         return None, None
 
-    path_params = request.path_params
+    path_params = getattr(request, "path_params", None) or {}
+    query_params = getattr(request, "query_params", None) or {}
+    body_params: Dict[str, Any] = {}
 
-    if resource_type and resource_param and resource_param in path_params:
-        try:
-            return resource_type, uuid.UUID(str(path_params[resource_param]))
-        except (ValueError, TypeError):
-            return resource_type, None
-
-    for param_name, res_type in [
-        ("teaching_assignment_id", "TEACHING_ASSIGNMENT"),
-        ("session_id", "ATTENDANCE_SESSION"),
-        ("delegation_id", "DELEGATION"),
-        ("request_id", "STUDENT_ATTENDANCE_REQUEST"),
-        ("class_section_id", "CLASS_SECTION"),
-        ("section_id", "CLASS_SECTION"),
-        ("department_id", "DEPARTMENT"),
-        ("campus_id", "CAMPUS"),
-        ("student_id", "STUDENT"),
-        ("student_user_id", "STUDENT"),
-    ]:
-        if param_name in path_params:
+    if getattr(request, "method", "").upper() in ("POST", "PUT", "PATCH"):
+        content_type = request.headers.get("content-type", "") if hasattr(request, "headers") else ""
+        if "application/json" in content_type.lower():
             try:
-                return res_type, uuid.UUID(str(path_params[param_name]))
-            except (ValueError, TypeError):
-                return res_type, None
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body_params = parsed
+            except Exception:
+                body_params = {}
+
+    sources = (path_params, query_params, body_params)
+
+    if resource_type and resource_param:
+        for src in sources:
+            found, parsed_uuid = _extract_uuid_from_mapping(src, resource_param)
+            if found:
+                return resource_type, parsed_uuid
+
+    for param_name, res_type in _RESOURCE_PARAM_MAP:
+        for src in sources:
+            found, parsed_uuid = _extract_uuid_from_mapping(src, param_name)
+            if found:
+                return res_type, parsed_uuid
 
     return None, None
+
+
+async def _write_denied_audit(db: AsyncSession, audit: AuthorizationAudit) -> None:
+    """Persist a DENIED AuthorizationAudit in an isolated transaction so 403 rollback does not lose it."""
+    from src.database import async_session_factory
+    try:
+        async with async_session_factory() as audit_db:
+            audit_db.add(audit)
+            await audit_db.commit()
+    except Exception:
+        try:
+            async with db.begin_nested():
+                db.add(audit)
+        except Exception as exc:
+            logger.warning("Failed to persist DENIED AuthorizationAudit: %s", exc)
 
 
 def require_permission(
@@ -237,9 +209,8 @@ def require_permission(
         db: AsyncSession = Depends(get_db_session),
     ) -> User:
         inst_id, membership = await resolve_tenant_and_membership(request, current_user, db)
-        await ensure_legacy_role_mapping(current_user, membership, db)
 
-        res_type, res_id = extract_target_resource(request, resource_type, resource_param)
+        res_type, res_id = await extract_target_resource(request, resource_type, resource_param)
 
         evaluator = AuthorizationEvaluator(db)
         decision = await evaluator.evaluate(
@@ -262,8 +233,7 @@ def require_permission(
                 outcome=AuditOutcome.DENIED,
                 reason=decision.reason,
             )
-            db.add(audit)
-            await db.flush()
+            await _write_denied_audit(db, audit)
 
             raise UnauthorizedRoleError(
                 f"Action requires permission '{permission_code}': {decision.reason}"
@@ -282,10 +252,12 @@ def require_roles(*allowed_roles: UserRole) -> Callable:
         current_user: User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db_session),
     ) -> User:
+        # Enforce active membership bound to the active institution context
+        active_inst_id, membership = await resolve_tenant_and_membership(request, current_user, db)
+
         legacy_allowed = (current_user.role in allowed_roles)
 
         if not legacy_allowed and (UserRole.ADMIN in allowed_roles or UserRole.FACULTY in allowed_roles):
-            from datetime import datetime, timezone
             from src.api.v1.auth import ADMIN_ROLE_CODES, FACULTY_ROLE_CODES
             now = datetime.now(timezone.utc)
             ra_stmt = (
@@ -293,7 +265,10 @@ def require_roles(*allowed_roles: UserRole) -> Callable:
                 .join(RoleAssignment, RoleAssignment.role_template_id == RoleTemplate.id)
                 .join(InstitutionMembership, RoleAssignment.membership_id == InstitutionMembership.id)
                 .where(
-                    InstitutionMembership.user_id == current_user.id,
+                    InstitutionMembership.id == membership.id,
+                    InstitutionMembership.institution_id == active_inst_id,
+                    InstitutionMembership.status == MembershipStatus.ACTIVE,
+                    RoleAssignment.institution_id == active_inst_id,
                     RoleAssignment.status == AssignmentStatus.ACTIVE,
                     RoleAssignment.valid_from <= now,
                     or_(RoleAssignment.valid_until.is_(None), RoleAssignment.valid_until > now),
@@ -301,7 +276,7 @@ def require_roles(*allowed_roles: UserRole) -> Callable:
                 )
             )
             codes = set((await db.execute(ra_stmt)).scalars().all())
-            if UserRole.ADMIN in allowed_roles and (codes & ADMIN_ROLE_CODES or "DEPARTMENT_HEAD" in codes or "DEPARTMENT_HEAD_COORDINATOR" in codes):
+            if UserRole.ADMIN in allowed_roles and (codes & ADMIN_ROLE_CODES):
                 legacy_allowed = True
             elif UserRole.FACULTY in allowed_roles and (codes & FACULTY_ROLE_CODES):
                 legacy_allowed = True

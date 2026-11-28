@@ -1,5 +1,8 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
 from typing import Any, Dict, Optional
+import uuid
 import jwt
 from passlib.context import CryptContext
 
@@ -13,15 +16,33 @@ pwd_context = CryptContext(
     deprecated="auto",
 )
 
+# Precomputed dummy hash for constant-time verification when user is not found
+_DUMMY_PASSWORD_HASH: str = pwd_context.hash("dummy-timing-protection-password")
+
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify a plain password against a stored hash."""
     return pwd_context.verify(plain_password, hashed_password)
 
 
+def verify_dummy_password(plain_password: str) -> bool:
+    """Run constant-time password verification against a dummy hash to prevent timing enumeration."""
+    return pwd_context.verify(plain_password, _DUMMY_PASSWORD_HASH)
+
+
 def get_password_hash(password: str) -> str:
     """Generate an Argon2 password hash."""
     return pwd_context.hash(password)
+
+
+def generate_refresh_token() -> str:
+    """Generate a cryptographically random opaque refresh token."""
+    return secrets.token_urlsafe(48)
+
+
+def hash_refresh_token(raw_token: str) -> str:
+    """Compute SHA-256 hex digest for storing/looking up refresh tokens."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def create_access_token(
@@ -30,8 +51,10 @@ def create_access_token(
     institutional_id: str,
     expires_delta: Optional[timedelta] = None,
     extra_claims: Optional[Dict[str, Any]] = None,
+    jti: Optional[str] = None,
+    token_version: int = 1,
 ) -> str:
-    """Create a signed JWT access token with standardized claims."""
+    """Create a signed JWT access token with standardized claims including jti and tv."""
     now = datetime.now(timezone.utc)
     if expires_delta:
         expire = now + expires_delta
@@ -42,6 +65,8 @@ def create_access_token(
         "sub": str(subject),
         "role": str(role),
         "institutional_id": str(institutional_id),
+        "jti": jti or str(uuid.uuid4()),
+        "tv": token_version,
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }

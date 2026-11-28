@@ -4,6 +4,8 @@
  * Fully supports IAC v1 granular permissions and canonical role assignments.
  */
 
+import { SecureTokenStore } from './secureTokenStore.ts';
+
 export interface RoleScopeInfo {
   scopeType: string;
   campusId?: string | null;
@@ -53,16 +55,46 @@ export interface AuthUser {
 
 export interface AuthSession {
   token: string;
+  refreshToken?: string;
+  expiresAt?: string;
   user: AuthUser;
 }
 
 const PERMISSION_ALIASES: Record<string, string[]> = {
   'attendance.session.start': ['attendance:scan'],
   'attendance:scan': ['attendance.session.start'],
+  'attendance.session.finalize': ['attendance:finalize'],
+  'attendance:finalize': ['attendance.session.finalize'],
+  'attendance.session.view': ['attendance:view'],
+  'attendance:view': ['attendance.session.view'],
+  'attendance.session.create': ['attendance:create'],
+  'attendance:create': ['attendance.session.create'],
+  'attendance.session.cancel': ['attendance:cancel'],
+  'attendance:cancel': ['attendance.session.cancel'],
+  'attendance.mark.manual': ['attendance:mark'],
+  'attendance:mark': ['attendance.mark.manual'],
+  'attendance.amendment.request': ['attendance:amend'],
+  'attendance:amend': ['attendance.amendment.request'],
+  'attendance.amendment.approve': ['attendance:amend:approve'],
+  'attendance:amend:approve': ['attendance.amendment.approve'],
   'attendance.candidate.review': ['attendance:review'],
   'attendance:review': ['attendance.candidate.review'],
+  'reports.view': ['reports:view'],
+  'reports:view': ['reports.view'],
+  'reports.export': ['reports:export'],
+  'reports:export': ['reports.export'],
+  'biometrics.enroll.assisted': ['biometrics:enroll'],
+  'biometrics:enroll': ['biometrics.enroll.assisted'],
+  'biometrics.enroll.self': ['biometrics:enroll:self'],
+  'biometrics:enroll:self': ['biometrics.enroll.self'],
+  'biometrics.status.view': ['biometrics:status'],
+  'biometrics:status': ['biometrics.status.view'],
+  'delegation.create': ['delegation:create'],
+  'delegation:create': ['delegation.create'],
   'delegation.approve': ['delegation:approve'],
   'delegation:approve': ['delegation.approve'],
+  'delegation.revoke': ['delegation:revoke'],
+  'delegation:revoke': ['delegation.revoke'],
 };
 
 let activeSession: AuthSession | null = null;
@@ -188,25 +220,34 @@ export const SessionStore = {
             });
         const authVersion = user?.authorizationVersion || 'v1.0';
         const nowIso = new Date().toISOString();
-        const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
+        const tokenExpiresAt =
+          session.expiresAt ||
+          new Date(Date.now() + 30 * 60 * 1000).toISOString();
+        const snapshotExpiresAt =
+          user?.authorizationSnapshot?.expires_at ||
+          new Date(Date.now() + 7 * 86400000).toISOString();
+
+        await SecureTokenStore.saveTokens(session.token, session.refreshToken);
 
         await db.runAsync(
           `INSERT OR REPLACE INTO local_auth_session (
              id, token, user_json, membership_id, authorization_snapshot_json,
-             authorization_version, last_server_validation_at, snapshot_expires_at, updated_at
-           ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?);`,
+             authorization_version, last_server_validation_at, token_expires_at, snapshot_expires_at, updated_at
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
           [
-            session.token,
+            'REDACTED_IN_SECURESTORE',
             JSON.stringify(session.user),
             membershipId,
             snapshotJson,
             authVersion,
             nowIso,
-            expiresAt,
+            tokenExpiresAt,
+            snapshotExpiresAt,
             nowIso,
           ]
         );
       } else {
+        await SecureTokenStore.clearTokens();
         await db.runAsync('DELETE FROM local_auth_session WHERE id = 1;');
       }
     } catch (e: any) {
@@ -230,15 +271,30 @@ export const SessionStore = {
           membership_id?: string;
           authorization_snapshot_json?: string;
           authorization_version?: string;
+          token_expires_at?: string;
         }>(
-          'SELECT token, user_json, membership_id, authorization_snapshot_json, authorization_version FROM local_auth_session WHERE id = 1;'
+          'SELECT token, user_json, membership_id, authorization_snapshot_json, authorization_version, token_expires_at FROM local_auth_session WHERE id = 1;'
         );
         // If clearSession or setSession occurred while this read was in flight, discard results
         if (sessionEpoch !== epoch) {
           return activeSession;
         }
         isInitialized = true;
-        if (row?.token && row?.user_json) {
+        if (row?.user_json) {
+          if (row.token_expires_at && new Date(row.token_expires_at).getTime() <= Date.now()) {
+            await SecureTokenStore.clearTokens();
+            await db.runAsync('DELETE FROM local_auth_session WHERE id = 1;');
+            activeSession = null;
+            return null;
+          }
+          const secureTokens = await SecureTokenStore.getTokens();
+          const resolvedToken =
+            secureTokens.accessToken ||
+            (row.token && row.token !== 'REDACTED_IN_SECURESTORE' ? row.token : null);
+          if (!resolvedToken) {
+            activeSession = null;
+            return null;
+          }
           const parsedUser = JSON.parse(row.user_json);
           if (row.membership_id) parsedUser.membershipId = row.membership_id;
           if (row.authorization_version) parsedUser.authorizationVersion = row.authorization_version;
@@ -248,7 +304,9 @@ export const SessionStore = {
             } catch {}
           }
           activeSession = {
-            token: row.token,
+            token: resolvedToken,
+            refreshToken: secureTokens.refreshToken ?? undefined,
+            expiresAt: row.token_expires_at ?? undefined,
             user: parsedUser,
           };
           sessionListeners.forEach((listener) => {
@@ -295,6 +353,10 @@ export const SessionStore = {
 
   getToken(): string | undefined {
     return activeSession?.token;
+  },
+
+  getRefreshToken(): string | undefined {
+    return activeSession?.refreshToken;
   },
 
   getUser(): AuthUser | null {
@@ -348,219 +410,232 @@ export const SessionStore = {
     return false;
   },
 
+  _hasExplicitPermissions(): boolean {
+    return Array.isArray(activeSession?.user?.permissions);
+  },
+
   canScanAttendance(): boolean {
-    return (
-      this.hasPermission('attendance.session.start') ||
-      this.hasPermission('attendance:scan') ||
-      this.hasAnyRole(['FACULTY', 'TEACHING_ASSISTANT', 'CLASS_ADVISOR'])
-    );
+    if (this._hasExplicitPermissions()) {
+      return this.hasPermission('attendance.session.start') || this.hasPermission('attendance:scan');
+    }
+    return this.hasAnyRole(['FACULTY', 'TEACHING_ASSISTANT', 'CLASS_ADVISOR']);
   },
 
   canAccessAdmin(): boolean {
-    return (
-      this.hasPermission('institution.view') ||
-      this.hasPermission('institution.manage') ||
-      this.hasPermission('campus.view') ||
-      this.hasPermission('campus.manage') ||
-      this.hasPermission('academic_structure.view') ||
-      this.hasPermission('access_control.assign_role') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'CAMPUS_ADMIN',
-        'ACCESS_ADMIN',
-        'IT_ADMIN',
-        'PRIVACY_BIOMETRIC_OFFICER',
-        'PRIVACY_BIOMETRIC_GOVERNANCE',
-        'DEPARTMENT_HEAD',
-        'DEPARTMENT_HEAD_COORDINATOR',
-        'ACADEMIC_REGISTRAR',
-        'PROGRAM_COORDINATOR',
-        'TIMETABLE_COORDINATOR',
-        'ADMISSIONS_OFFICER',
-        'ENROLLMENT_OFFICER',
-        'STUDENT_RECORDS_OFFICER',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('institution.view') ||
+        this.hasPermission('institution.manage') ||
+        this.hasPermission('campus.view') ||
+        this.hasPermission('campus.manage') ||
+        this.hasPermission('academic_structure.view') ||
+        this.hasPermission('access_control.assign_role')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'CAMPUS_ADMIN',
+      'ACCESS_ADMIN',
+      'IT_ADMIN',
+      'PRIVACY_BIOMETRIC_OFFICER',
+      'PRIVACY_BIOMETRIC_GOVERNANCE',
+      'DEPARTMENT_HEAD',
+      'DEPARTMENT_HEAD_COORDINATOR',
+      'ACADEMIC_REGISTRAR',
+      'PROGRAM_COORDINATOR',
+      'TIMETABLE_COORDINATOR',
+      'ADMISSIONS_OFFICER',
+      'ENROLLMENT_OFFICER',
+      'STUDENT_RECORDS_OFFICER',
+    ]);
   },
 
   canManagePeople(): boolean {
-    return (
-      this.hasPermission('membership.view') ||
-      this.hasPermission('membership.invite') ||
-      this.hasPermission('membership.manage') ||
-      this.hasPermission('role_assignment.view') ||
-      this.hasPermission('student_records.update') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'CAMPUS_ADMIN',
-        'ACCESS_ADMIN',
-        'DEPARTMENT_HEAD',
-        'DEPARTMENT_HEAD_COORDINATOR',
-        'ACADEMIC_REGISTRAR',
-        'STUDENT_RECORDS_OFFICER',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('membership.view') ||
+        this.hasPermission('membership.invite') ||
+        this.hasPermission('membership.manage') ||
+        this.hasPermission('role_assignment.view') ||
+        this.hasPermission('student_records.update')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'CAMPUS_ADMIN',
+      'ACCESS_ADMIN',
+      'DEPARTMENT_HEAD',
+      'DEPARTMENT_HEAD_COORDINATOR',
+      'ACADEMIC_REGISTRAR',
+      'STUDENT_RECORDS_OFFICER',
+    ]);
   },
 
   canManageAccessControl(): boolean {
-    return (
-      this.hasPermission('role_assignment.create') ||
-      this.hasPermission('role_assignment.revoke') ||
-      this.hasPermission('security.policy.manage') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'ACCESS_ADMIN',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('role_assignment.create') ||
+        this.hasPermission('role_assignment.revoke') ||
+        this.hasPermission('security.policy.manage')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'ACCESS_ADMIN',
+    ]);
   },
 
   canManageAcademics(): boolean {
-    return (
-      this.hasPermission('academic_structure.view') ||
-      this.hasPermission('academic_structure.create') ||
-      this.hasPermission('academic_structure.update') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'CAMPUS_ADMIN',
-        'ACADEMIC_REGISTRAR',
-        'DEPARTMENT_HEAD',
-        'DEPARTMENT_HEAD_COORDINATOR',
-        'PROGRAM_COORDINATOR',
-        'TIMETABLE_COORDINATOR',
-        'FACULTY',
-        'TEACHING_FACULTY',
-        'SECTION_COORDINATOR',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('academic_structure.view') ||
+        this.hasPermission('academic_structure.create') ||
+        this.hasPermission('academic_structure.update')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'CAMPUS_ADMIN',
+      'ACADEMIC_REGISTRAR',
+      'DEPARTMENT_HEAD',
+      'DEPARTMENT_HEAD_COORDINATOR',
+      'PROGRAM_COORDINATOR',
+      'TIMETABLE_COORDINATOR',
+      'FACULTY',
+    ]);
   },
 
   canEnrollStudents(): boolean {
-    return (
-      this.hasPermission('student_enrollment.create') ||
-      this.hasPermission('membership.invite') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'ACADEMIC_REGISTRAR',
-        'DEPARTMENT_HEAD',
-        'FACULTY',
-        'TEACHING_FACULTY',
-        'SECTION_COORDINATOR',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('student_enrollment.create') ||
+        this.hasPermission('membership.invite')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'ACADEMIC_REGISTRAR',
+      'DEPARTMENT_HEAD',
+      'FACULTY',
+    ]);
   },
 
   canEditAcademics(): boolean {
-    return (
-      this.hasPermission('academic_structure.create') ||
-      this.hasPermission('academic_structure.update') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'CAMPUS_ADMIN',
-        'ACADEMIC_REGISTRAR',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('academic_structure.create') ||
+        this.hasPermission('academic_structure.update')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'CAMPUS_ADMIN',
+      'ACADEMIC_REGISTRAR',
+    ]);
   },
 
   canManageSettings(): boolean {
-    return (
-      this.hasPermission('institution.manage') ||
-      this.hasPermission('technical_settings.manage') ||
-      this.hasPermission('security.policy.manage') ||
-      this.hasPermission('biometrics.policy.manage') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'IT_ADMIN',
-        'PRIVACY_BIOMETRIC_OFFICER',
-        'PRIVACY_BIOMETRIC_GOVERNANCE',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('institution.manage') ||
+        this.hasPermission('technical_settings.manage') ||
+        this.hasPermission('security.policy.manage') ||
+        this.hasPermission('biometrics.policy.manage')
+      );
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'IT_ADMIN',
+      'PRIVACY_BIOMETRIC_OFFICER',
+      'PRIVACY_BIOMETRIC_GOVERNANCE',
+    ]);
   },
 
   canViewReports(): boolean {
-    return (
-      this.hasPermission('reports.view') ||
-      this.hasPermission('reports.export') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'CAMPUS_ADMIN',
-        'DEPARTMENT_HEAD',
-        'DEPARTMENT_HEAD_COORDINATOR',
-        'FACULTY',
-        'ATTENDANCE_AUDITOR',
-        'INSTITUTIONAL_AUDITOR',
-        'CLASS_ADVISOR',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return this.hasPermission('reports.view') || this.hasPermission('reports.export');
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'CAMPUS_ADMIN',
+      'DEPARTMENT_HEAD',
+      'DEPARTMENT_HEAD_COORDINATOR',
+      'FACULTY',
+      'ATTENDANCE_AUDITOR',
+      'INSTITUTIONAL_AUDITOR',
+      'CLASS_ADVISOR',
+    ]);
   },
 
   canExportReports(): boolean {
-    return (
-      this.hasPermission('reports.export') ||
-      this.hasAnyRole([
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'DEPARTMENT_HEAD',
-        'DEPARTMENT_HEAD_COORDINATOR',
-        'FACULTY',
-        'ATTENDANCE_AUDITOR',
-        'INSTITUTIONAL_AUDITOR',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return this.hasPermission('reports.export');
+    }
+    return this.hasAnyRole([
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'DEPARTMENT_HEAD',
+      'DEPARTMENT_HEAD_COORDINATOR',
+      'FACULTY',
+      'ATTENDANCE_AUDITOR',
+      'INSTITUTIONAL_AUDITOR',
+    ]);
   },
 
   canConductAssistedEnrollment(): boolean {
-    return (
-      this.hasPermission('biometrics.enroll.assisted') ||
-      this.hasAnyRole([
-        'BIOMETRIC_ENROLLMENT_OFFICER',
-        'ADMIN',
-        'INSTITUTION_OWNER',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'FACULTY',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return this.hasPermission('biometrics.enroll.assisted');
+    }
+    return this.hasAnyRole([
+      'BIOMETRIC_ENROLLMENT_OFFICER',
+      'ADMIN',
+      'INSTITUTION_OWNER',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'FACULTY',
+    ]);
   },
 
   canManageDelegations(): boolean {
-    return (
-      this.hasPermission('delegation.create') ||
-      this.hasPermission('delegation.approve') ||
-      this.hasPermission('role.delegate') ||
-      this.canApproveDelegation() ||
-      this.hasAnyRole([
-        'FACULTY',
-        'DEPARTMENT_HEAD',
-        'DEPARTMENT_HEAD_COORDINATOR',
-        'ADMIN',
-        'CENTRAL_INSTITUTION_ADMIN',
-        'CAMPUS_ADMIN',
-      ])
-    );
+    if (this._hasExplicitPermissions()) {
+      return (
+        this.hasPermission('delegation.create') ||
+        this.hasPermission('delegation.approve') ||
+        this.hasPermission('role.delegate') ||
+        this.canApproveDelegation()
+      );
+    }
+    return this.hasAnyRole([
+      'FACULTY',
+      'DEPARTMENT_HEAD',
+      'DEPARTMENT_HEAD_COORDINATOR',
+      'ADMIN',
+      'CENTRAL_INSTITUTION_ADMIN',
+      'CAMPUS_ADMIN',
+    ]);
   },
 
   canViewClasses(): boolean {
-    return (
-      this.canScanAttendance() ||
-      this.hasPermission('academic_structure.view') ||
-      this.hasAnyRole(['FACULTY', 'TEACHING_ASSISTANT', 'CLASS_ADVISOR'])
-    );
+    if (this._hasExplicitPermissions()) {
+      return this.canScanAttendance() || this.hasPermission('academic_structure.view');
+    }
+    return this.canScanAttendance() || this.hasAnyRole(['FACULTY', 'TEACHING_ASSISTANT', 'CLASS_ADVISOR']);
   },
 
   isDualRole(): boolean {
@@ -568,19 +643,23 @@ export const SessionStore = {
   },
 
   canApproveDelegation(): boolean {
-    return (
-      this.hasPermission('delegation.approve') ||
-      this.hasPermission('delegation:approve') ||
-      this.hasAnyRole(['DEPARTMENT_HEAD', 'DEPARTMENT_HEAD_COORDINATOR', 'ADMIN', 'CENTRAL_INSTITUTION_ADMIN', 'CAMPUS_ADMIN'])
-    );
+    if (this._hasExplicitPermissions()) {
+      return this.hasPermission('delegation.approve') || this.hasPermission('delegation:approve');
+    }
+    return this.hasAnyRole(['DEPARTMENT_HEAD', 'DEPARTMENT_HEAD_COORDINATOR', 'ADMIN', 'CENTRAL_INSTITUTION_ADMIN', 'CAMPUS_ADMIN']);
   },
 
   async hasPendingSync(userId?: string): Promise<number> {
     try {
       const db = await getSessionDb();
-      const row = await db.getFirstAsync<{ count: number }>(
-        "SELECT COUNT(*) as count FROM sync_queue WHERE sync_status = 'PENDING';"
-      );
+      const row = userId
+        ? await db.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) as count FROM sync_queue WHERE sync_status = 'PENDING' AND actor_user_id = ?;",
+            [userId]
+          )
+        : await db.getFirstAsync<{ count: number }>(
+            "SELECT COUNT(*) as count FROM sync_queue WHERE sync_status = 'PENDING';"
+          );
       return row?.count ?? 0;
     } catch (e) {
       return 0;
@@ -593,8 +672,24 @@ export const SessionStore = {
     activeSession = null;
     isInitialized = true;
     try {
+      await SecureTokenStore.clearTokens();
       const db = await getSessionDb();
       await db.runAsync('DELETE FROM local_auth_session WHERE id = 1;');
+      const userScopedTables = [
+        'cached_rosters',
+        'cached_embeddings',
+        'cached_notifications',
+        'cached_student_attendance',
+        'cached_student_subject_history',
+        'cached_student_requests',
+      ];
+      for (const table of userScopedTables) {
+        try {
+          await db.runAsync(`DELETE FROM ${table};`);
+        } catch {
+          // Table may not exist in minimal unit-test schemas
+        }
+      }
       if (!preservePendingSync) {
         await db.runAsync("DELETE FROM sync_queue WHERE sync_status = 'PENDING';");
       }

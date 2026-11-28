@@ -1,18 +1,29 @@
-from datetime import datetime, timezone
-from typing import List, Optional, Set
-from fastapi import APIRouter, Depends, Request, status
-from sqlalchemy import and_, func, or_, select
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
+import time
+from typing import Deque, Dict, List, Optional, Set, Tuple
+import uuid
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import get_settings
 from src.core.exceptions import AuthenticationError
 from src.core.permissions import (
-    ensure_legacy_role_mapping,
+    bearer_scheme,
     get_current_user,
     resolve_tenant_and_membership,
 )
-from src.core.security import create_access_token, verify_password
+from src.core.security import (
+    create_access_token,
+    decode_access_token,
+    generate_refresh_token,
+    hash_refresh_token,
+    verify_dummy_password,
+    verify_password,
+)
 from src.database import get_db_session
 from src.models.access_control import (
     AssignmentStatus,
@@ -20,9 +31,11 @@ from src.models.access_control import (
     RoleAssignmentScope,
     RoleTemplate,
 )
-from src.models.user import AccountStatus, User, UserRole
+from src.models.user import AccountStatus, RefreshToken, RevokedToken, User, UserRole
 from src.schemas.auth import (
     LoginRequest,
+    LogoutRequest,
+    RefreshTokenRequest,
     RoleAssignmentSummary,
     TokenResponse,
     UserContextResponse,
@@ -31,6 +44,51 @@ from src.schemas.auth import (
 settings = get_settings()
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication & Context"])
+
+# In-memory sliding-window brute-force protection keyed by (client_ip, username)
+_FAILED_LOGIN_ATTEMPTS: Dict[Tuple[str, str], Deque[float]] = defaultdict(deque)
+_LOCKED_OUT_UNTIL: Dict[Tuple[str, str], float] = {}
+
+
+def reset_login_rate_limiter() -> None:
+    """Reset in-memory login rate-limit state (intended for test isolation)."""
+    _FAILED_LOGIN_ATTEMPTS.clear()
+    _LOCKED_OUT_UNTIL.clear()
+
+
+def _client_key(request: Request, username: str) -> Tuple[str, str]:
+    client_ip = request.client.host if request and request.client else "unknown"
+    return (client_ip, username.strip().lower())
+
+
+def _check_login_rate_limit(key: Tuple[str, str]) -> None:
+    now = time.monotonic()
+    lock_until = _LOCKED_OUT_UNTIL.get(key)
+    if lock_until and now < lock_until:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again later.",
+        )
+    if lock_until and now >= lock_until:
+        _LOCKED_OUT_UNTIL.pop(key, None)
+
+
+def _record_failed_login(key: Tuple[str, str]) -> None:
+    now = time.monotonic()
+    window = settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    max_attempts = settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS
+    q = _FAILED_LOGIN_ATTEMPTS[key]
+    while q and now - q[0] > window:
+        q.popleft()
+    q.append(now)
+    if len(q) >= max_attempts:
+        _LOCKED_OUT_UNTIL[key] = now + settings.LOGIN_LOCKOUT_SECONDS
+        q.clear()
+
+
+def _clear_failed_login(key: Tuple[str, str]) -> None:
+    _FAILED_LOGIN_ATTEMPTS.pop(key, None)
+    _LOCKED_OUT_UNTIL.pop(key, None)
 
 ADMIN_ROLE_CODES: Set[str] = {
     "INSTITUTION_OWNER",
@@ -104,9 +162,6 @@ async def build_user_context(
     # Resolve active tenant and membership context
     inst_id, membership = await resolve_tenant_and_membership(request, user, db)
 
-    # Ensure legacy role mapping if membership has no active role assignment
-    await ensure_legacy_role_mapping(user, membership, db)
-
     # Query active role assignments with temporal bounds matching AuthorizationEvaluator
     now = datetime.now(timezone.utc)
     assignment_stmt = (
@@ -138,29 +193,21 @@ async def build_user_context(
         if not tpl or not tpl.is_active:
             continue
 
+        if not assignment.scopes:
+            # Unscoped assignments grant no resource access in AuthorizationEvaluator
+            continue
+
         for perm in tpl.permissions:
             permissions_set.add(perm.code)
 
-        if assignment.scopes:
-            for scope in assignment.scopes:
-                dept_code = scope.department.code if scope.department else None
-                role_assignments_summary.append(
-                    RoleAssignmentSummary(
-                        role_template_code=tpl.code,
-                        role_template_name=tpl.name,
-                        scope_type=scope.scope_type.value if hasattr(scope.scope_type, "value") else str(scope.scope_type),
-                        department_code=dept_code,
-                        valid_from=assignment.valid_from,
-                        valid_until=assignment.valid_until,
-                    )
-                )
-        else:
+        for scope in assignment.scopes:
+            dept_code = scope.department.code if scope.department else None
             role_assignments_summary.append(
                 RoleAssignmentSummary(
                     role_template_code=tpl.code,
                     role_template_name=tpl.name,
-                    scope_type="INSTITUTION",
-                    department_code=None,
+                    scope_type=scope.scope_type.value if hasattr(scope.scope_type, "value") else str(scope.scope_type),
+                    department_code=dept_code,
                     valid_from=assignment.valid_from,
                     valid_until=assignment.valid_until,
                 )
@@ -168,7 +215,6 @@ async def build_user_context(
 
     computed_role = compute_legacy_role(user, assignments)
 
-    from datetime import timedelta
     snapshot = {
         "membership_id": str(membership.id) if membership else None,
         "user_id": str(user.id),
@@ -191,8 +237,8 @@ async def build_user_context(
                         "class_section_id": str(s.class_section_id) if s.class_section_id else None,
                     }
                     for s in assignment.scopes
-                ] if assignment.scopes else [{"scope_type": "INSTITUTION"}],
-                "permissions": [p.code for p in assignment.role_template.permissions] if assignment.role_template else [],
+                ],
+                "permissions": [p.code for p in assignment.role_template.permissions] if (assignment.role_template and assignment.scopes) else [],
                 "valid_from": assignment.valid_from.isoformat() if assignment.valid_from else None,
                 "valid_until": assignment.valid_until.isoformat() if assignment.valid_until else None,
             }
@@ -217,6 +263,42 @@ async def build_user_context(
     )
 
 
+async def _issue_token_pair(
+    user: User,
+    user_context: UserContextResponse,
+    db: AsyncSession,
+) -> TokenResponse:
+    """Issue a short-lived JWT access token and a persisted rotating refresh token."""
+    jti = str(uuid.uuid4())
+    raw_refresh = generate_refresh_token()
+    now = datetime.now(timezone.utc)
+
+    rt = RefreshToken(
+        user_id=user.id,
+        token_hash=hash_refresh_token(raw_refresh),
+        jti=jti,
+        expires_at=now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+    db.add(rt)
+    await db.flush()
+
+    token = create_access_token(
+        subject=str(user.id),
+        role=user_context.role.value,
+        institutional_id=user.institutional_id,
+        jti=jti,
+        token_version=user.token_version,
+    )
+
+    return TokenResponse(
+        access_token=token,
+        refresh_token=raw_refresh,
+        token_type="bearer",
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        user=user_context,
+    )
+
+
 @router.post(
     "/login",
     response_model=TokenResponse,
@@ -230,49 +312,166 @@ async def login(
 ):
     """
     Authenticate user by institutional ID or email with plaintext password.
-    Returns signed JWT access token and user context without leaking account existence.
+    Returns signed JWT access token, rotating refresh token, and user context without leaking account existence.
     """
     username = payload.username.strip()
-    lookup_ids = [username.lower()]
-    if username.lower() == "admin":
-        lookup_ids.append("admin_meera")
+    rate_key = _client_key(request, username)
+    _check_login_rate_limit(rate_key)
 
+    lookup_id = username.lower()
     stmt = (
         select(User)
         .options(selectinload(User.face_profile))
         .where(
             or_(
-                func.lower(User.institutional_id).in_(lookup_ids),
-                func.lower(User.email).in_(lookup_ids),
+                func.lower(User.institutional_id) == lookup_id,
+                func.lower(User.email) == lookup_id,
             )
         )
     )
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
 
-    if not user or not verify_password(payload.password, user.password_hash):
+    if not user:
+        verify_dummy_password(payload.password)
+        _record_failed_login(rate_key)
+        raise AuthenticationError("Invalid username or password", {"field": "credentials"})
+
+    if not verify_password(payload.password, user.password_hash):
+        _record_failed_login(rate_key)
         raise AuthenticationError("Invalid username or password", {"field": "credentials"})
 
     if user.account_status != AccountStatus.ACTIVE:
+        _record_failed_login(rate_key)
         raise AuthenticationError(
             f"User account is {user.account_status.value.lower()}",
             {"account_status": user.account_status.value},
         )
 
+    _clear_failed_login(rate_key)
     user_context = await build_user_context(user, db, request)
+    return await _issue_token_pair(user, user_context, db)
 
-    token = create_access_token(
-        subject=str(user.id),
-        role=user_context.role.value,
-        institutional_id=user.institutional_id,
-    )
 
-    return TokenResponse(
-        access_token=token,
-        token_type="bearer",
-        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        user=user_context,
-    )
+@router.post(
+    "/refresh",
+    response_model=TokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Rotate refresh token and issue a new access token",
+)
+async def refresh_session(
+    payload: RefreshTokenRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Validate and rotate an opaque refresh token with reuse detection."""
+    token_hash = hash_refresh_token(payload.refresh_token)
+    rt = (
+        await db.execute(select(RefreshToken).where(RefreshToken.token_hash == token_hash))
+    ).scalar_one_or_none()
+
+    if not rt:
+        raise AuthenticationError("Invalid refresh token", {"error": "invalid_refresh_token"})
+
+    now = datetime.now(timezone.utc)
+    if rt.revoked_at is not None:
+        # Reuse detection: revoke all active refresh tokens for this user
+        await db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == rt.user_id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        await db.flush()
+        raise AuthenticationError("Refresh token has been revoked", {"error": "refresh_token_revoked"})
+
+    expires_at = rt.expires_at if rt.expires_at.tzinfo else rt.expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        rt.revoked_at = now
+        await db.flush()
+        raise AuthenticationError("Refresh token has expired", {"error": "refresh_token_expired"})
+
+    user = (
+        await db.execute(
+            select(User).options(selectinload(User.face_profile)).where(User.id == rt.user_id)
+        )
+    ).scalar_one_or_none()
+    if not user or user.account_status != AccountStatus.ACTIVE:
+        raise AuthenticationError("User account is inactive or missing")
+
+    # Revoke old refresh token and issue rotated pair
+    rt.revoked_at = now
+    user_context = await build_user_context(user, db, request)
+    response = await _issue_token_pair(user, user_context, db)
+    new_rt = (
+        await db.execute(
+            select(RefreshToken).where(RefreshToken.token_hash == hash_refresh_token(response.refresh_token))
+        )
+    ).scalar_one_or_none()
+    if new_rt:
+        rt.replaced_by_id = new_rt.id
+    await db.flush()
+    return response
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_200_OK,
+    summary="Revoke current access token and refresh token",
+)
+async def logout(
+    payload: Optional[LogoutRequest] = None,
+    auth_header: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Immediately revoke the caller's active JWT (by jti) and associated refresh token(s)."""
+    now = datetime.now(timezone.utc)
+    jti: Optional[str] = None
+    exp_dt = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+
+    if auth_header:
+        claims = decode_access_token(auth_header.credentials)
+        jti = claims.get("jti")
+        if "exp" in claims:
+            exp_dt = datetime.fromtimestamp(int(claims["exp"]), tz=timezone.utc)
+
+    if jti:
+        existing_revoked = (
+            await db.execute(select(RevokedToken).where(RevokedToken.jti == str(jti)))
+        ).scalar_one_or_none()
+        if not existing_revoked:
+            db.add(
+                RevokedToken(
+                    jti=str(jti),
+                    user_id=current_user.id,
+                    expires_at=exp_dt,
+                    revoked_at=now,
+                )
+            )
+        await db.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == current_user.id,
+                RefreshToken.jti == str(jti),
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+
+    if payload and payload.refresh_token:
+        rt_hash = hash_refresh_token(payload.refresh_token)
+        await db.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == current_user.id,
+                RefreshToken.token_hash == rt_hash,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+
+    await db.flush()
+    return {"message": "Successfully logged out"}
 
 
 @router.get("/me", response_model=UserContextResponse, summary="Retrieve authenticated user profile")

@@ -97,7 +97,7 @@ export default function FacultyProfileScreen() {
 
   const handleSignOutPress = async () => {
     try {
-      const count = await SessionStore.hasPendingSync();
+      const count = await SessionStore.hasPendingSync(user?.id);
       setPendingQueueCount(count);
     } catch (_) {}
     setShowSignOutSheet(true);
@@ -108,9 +108,9 @@ export default function FacultyProfileScreen() {
     setIsSigningOut(true);
     try {
       setShowSignOutSheet(false);
-      // Allow native dialog to dismiss on UI thread before navigation transition
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      await SessionStore.clearSession(true);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const { performSignOut } = await import('@/services/authService');
+      await performSignOut();
     } catch (e) {
       console.warn('Sign out error:', e);
     } finally {

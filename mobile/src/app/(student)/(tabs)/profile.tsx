@@ -70,9 +70,9 @@ export default function StudentProfileScreen() {
     setIsSigningOut(true);
     try {
       setShowSignOutSheet(false);
-      // Allow native dialog to dismiss on UI thread before navigation transition
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      await SessionStore.clearSession(true);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const { performSignOut } = await import('@/services/authService');
+      await performSignOut();
     } catch (e) {
       console.warn('Sign out error:', e);
     } finally {

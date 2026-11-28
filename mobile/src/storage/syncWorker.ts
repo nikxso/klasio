@@ -91,17 +91,20 @@ export class AttendanceSyncWorker {
   static async getPendingQueueItems(
     limit: number = 5,
     customDb?: any,
-    ignoreNextRetry: boolean = false
+    ignoreNextRetry: boolean = false,
+    actorUserId?: string
   ): Promise<SyncQueueRow[]> {
     const db = await resolveDb(customDb);
     const nowIso = new Date().toISOString();
+    const userFilter = actorUserId ? ' AND actor_user_id = ?' : '';
+    const userParams = actorUserId ? [actorUserId] : [];
 
     const query = ignoreNextRetry
       ? `SELECT queue_id, client_session_uuid, operation_type, client_amendment_id, endpoint_path, payload_json,
                 actor_membership_id, authorizing_role_assignment_id, delegation_id, authorization_version,
                 sync_status, retry_count, last_error, next_retry_at, created_at, updated_at
          FROM sync_queue
-         WHERE sync_status = 'PENDING'
+         WHERE sync_status = 'PENDING'${userFilter}
          ORDER BY queue_id ASC
          LIMIT ?;`
       : `SELECT queue_id, client_session_uuid, operation_type, client_amendment_id, endpoint_path, payload_json,
@@ -109,10 +112,10 @@ export class AttendanceSyncWorker {
                 sync_status, retry_count, last_error, next_retry_at, created_at, updated_at
          FROM sync_queue
          WHERE sync_status = 'PENDING'
-           AND (next_retry_at IS NULL OR next_retry_at <= ?)
+           AND (next_retry_at IS NULL OR next_retry_at <= ?)${userFilter}
          ORDER BY queue_id ASC
          LIMIT ?;`;
-    const params = ignoreNextRetry ? [limit] : [nowIso, limit];
+    const params = ignoreNextRetry ? [...userParams, limit] : [nowIso, ...userParams, limit];
     const rows = await db.getAll<any>(query, params);
 
     return rows.map((r) => ({
@@ -253,9 +256,10 @@ export class AttendanceSyncWorker {
     transport: HttpTransportFn,
     authToken?: string,
     customDb?: any,
-    ignoreNextRetry: boolean = false
+    ignoreNextRetry: boolean = false,
+    actorUserId?: string
   ): Promise<{ processed: number; succeeded: number; failed: number; retried: number }> {
-    const items = await AttendanceSyncWorker.getPendingQueueItems(10, customDb, ignoreNextRetry);
+    const items = await AttendanceSyncWorker.getPendingQueueItems(10, customDb, ignoreNextRetry, actorUserId);
     let succeeded = 0;
     let failed = 0;
     let retried = 0;
@@ -298,7 +302,8 @@ export class AttendanceSyncWorker {
     transport?: HttpTransportFn,
     authToken?: string,
     customDb?: any,
-    retryFailed: boolean = true
+    retryFailed: boolean = true,
+    actorUserId?: string
   ): Promise<{ processed: number; succeeded: number; failed: number }> {
     if (retryFailed) {
       await AttendanceSyncWorker.resetFailedQueueItems(customDb).catch(() => {});
@@ -346,7 +351,7 @@ export class AttendanceSyncWorker {
       const stored = await SessionStore.initFromStorage();
       effectiveToken = stored?.token;
     }
-    const res = await AttendanceSyncWorker.drainQueue(activeTransport, effectiveToken || undefined, customDb, true);
+    const res = await AttendanceSyncWorker.drainQueue(activeTransport, effectiveToken || undefined, customDb, true, actorUserId);
     return {
       processed: res.processed,
       succeeded: res.succeeded,

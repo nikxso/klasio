@@ -53,6 +53,47 @@ async def seed_iac_users(db_session: AsyncSession):
     db_session.add_all([admin_user, faculty_user, student_user])
     await db_session.flush()
 
+    inst_uuid = uuid.UUID(DEFAULT_INSTITUTION_ID)
+    role_map = [
+        (admin_user, "CENTRAL_INSTITUTION_ADMIN"),
+        (faculty_user, "FACULTY"),
+        (student_user, "STUDENT"),
+    ]
+    for u, tpl_code in role_map:
+        mem = (
+            await db_session.execute(
+                select(InstitutionMembership).where(
+                    InstitutionMembership.user_id == u.id,
+                    InstitutionMembership.institution_id == inst_uuid,
+                )
+            )
+        ).scalar_one_or_none()
+        if not mem:
+            mem = InstitutionMembership(
+                institution_id=inst_uuid,
+                user_id=u.id,
+                status=MembershipStatus.ACTIVE,
+            )
+            db_session.add(mem)
+            await db_session.flush()
+        tpl = (await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == tpl_code))).scalar_one()
+        ra = RoleAssignment(
+            institution_id=inst_uuid,
+            membership_id=mem.id,
+            role_template_id=tpl.id,
+            status=AssignmentStatus.ACTIVE,
+        )
+        db_session.add(ra)
+        await db_session.flush()
+        db_session.add(
+            RoleAssignmentScope(
+                role_assignment_id=ra.id,
+                institution_id=inst_uuid,
+                scope_type=RoleScopeType.INSTITUTION,
+            )
+        )
+    await db_session.flush()
+
     return {
         "admin": admin_user,
         "faculty": faculty_user,
@@ -253,7 +294,7 @@ async def test_inactive_role_assignments_excluded(
     res_stu = await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == "STUDENT"))
     student_tpl = res_stu.scalar_one()
 
-    # Add active STUDENT assignment
+    # Add active STUDENT assignment with scope
     active_assignment = RoleAssignment(
         institution_id=inst_uuid,
         membership_id=membership.id,
@@ -261,6 +302,14 @@ async def test_inactive_role_assignments_excluded(
         status=AssignmentStatus.ACTIVE,
     )
     db_session.add(active_assignment)
+    await db_session.flush()
+    db_session.add(
+        RoleAssignmentScope(
+            role_assignment_id=active_assignment.id,
+            institution_id=inst_uuid,
+            scope_type=RoleScopeType.INSTITUTION,
+        )
+    )
 
     # Add REVOKED FACULTY assignment
     revoked_assignment = RoleAssignment(
@@ -413,6 +462,15 @@ async def test_temporal_window_excludes_future_and_expired_assignments(
         valid_until=now + timedelta(hours=1),
     )
     db_session.add_all([future_assignment, expired_assignment, valid_assignment])
+    await db_session.flush()
+    for ra in (future_assignment, expired_assignment, valid_assignment):
+        db_session.add(
+            RoleAssignmentScope(
+                role_assignment_id=ra.id,
+                institution_id=inst_uuid,
+                scope_type=RoleScopeType.INSTITUTION,
+            )
+        )
     await db_session.flush()
 
     response = await async_client.post(

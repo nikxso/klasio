@@ -110,18 +110,41 @@ def test_settings_security_validation_in_staging_and_production():
         )
     assert "minimum 32 characters" in str(exc.value)
 
-    # Staging with valid strong secret succeeds
+    # Staging with valid strong secret, CORS, and DB URL succeeds
     staging_settings = Settings(
         ENVIRONMENT="staging",
         SECRET_KEY="a" * 32,
+        CORS_ORIGINS=["https://staging.klasio.edu"],
+        DATABASE_URL="postgresql+asyncpg://prod_user:strong_pass@db:5432/atten_db",
     )
     assert staging_settings.ENVIRONMENT == "staging"
+
+    # Staging with wildcard CORS_ORIGINS must fail
+    with pytest.raises(ValueError) as exc:
+        Settings(
+            ENVIRONMENT="staging",
+            SECRET_KEY="a" * 32,
+            CORS_ORIGINS=["*"],
+            DATABASE_URL="postgresql+asyncpg://prod_user:strong_pass@db:5432/atten_db",
+        )
+    assert "Wildcard CORS_ORIGINS" in str(exc.value)
+
+    # Staging with default DATABASE_URL credentials must fail
+    with pytest.raises(ValueError) as exc:
+        Settings(
+            ENVIRONMENT="staging",
+            SECRET_KEY="a" * 32,
+            CORS_ORIGINS=["https://staging.klasio.edu"],
+        )
+    assert "Default DATABASE_URL credentials" in str(exc.value)
 
     # Production with DEBUG=True must fail
     with pytest.raises(ValueError) as exc:
         Settings(
             ENVIRONMENT="production",
             SECRET_KEY="a" * 32,
+            CORS_ORIGINS=["https://app.klasio.edu"],
+            DATABASE_URL="postgresql+asyncpg://prod_user:strong_pass@db:5432/atten_db",
             DEBUG=True,
         )
     assert "DEBUG mode must be disabled in production" in str(exc.value)

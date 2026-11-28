@@ -333,4 +333,41 @@ describe('Sign-Out Architecture & Redirection Integrity Contract', () => {
 
     assert.equal(SessionStore.getSession(), null, 'Session must remain null after concurrent clear');
   });
+
+  test('12. Offline login fallback removed and AuthNavigationGuard + logout teardown wired across screens', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { join, dirname } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const rootDir = join(dirname(fileURLToPath(import.meta.url)), '../..');
+
+    const indexSrc = readFileSync(join(rootDir, 'app/index.tsx'), 'utf-8');
+    const catchBlock = indexSrc.slice(indexSrc.indexOf('} catch (e) {'));
+    assert.equal(
+      catchBlock.includes('initFromStorage'),
+      false,
+      'handleSignIn catch block must never bypass password verification using cached session'
+    );
+
+    const rootLayoutSrc = readFileSync(join(rootDir, 'app/_layout.tsx'), 'utf-8');
+    assert.equal(rootLayoutSrc.includes('AuthNavigationGuard'), true);
+    assert.equal(rootLayoutSrc.includes('LogBox.ignoreAllLogs(true)'), false);
+
+    for (const relPath of [
+      'app/(faculty)/(tabs)/profile.tsx',
+      'app/(student)/(tabs)/profile.tsx',
+      'app/(admin)/(tabs)/settings.tsx',
+    ]) {
+      const screenSrc = readFileSync(join(rootDir, relPath), 'utf-8');
+      assert.equal(
+        screenSrc.includes('performSignOut'),
+        true,
+        `${relPath} must use standardized performSignOut()`
+      );
+      assert.equal(
+        screenSrc.includes('requestAnimationFrame'),
+        true,
+        `${relPath} must await requestAnimationFrame after closing modal`
+      );
+    }
+  });
 });

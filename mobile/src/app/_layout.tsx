@@ -1,11 +1,10 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Stack, useRouter } from 'expo-router';
+import { Stack, useRootNavigationState, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ActivityIndicator,
   Animated,
-  LogBox,
   NativeModules,
   Platform,
   Pressable,
@@ -17,6 +16,7 @@ import { useFonts } from 'expo-font';
 import { Bell, Sparkles, X } from 'lucide-react-native';
 import { Colors } from '@/theme/tokens';
 import { SessionStore } from '@/storage/sessionStore';
+import { useSession } from '@/hooks/useSession';
 import { useAutoSync } from '@/services/autoSyncService';
 import {
   checkForAppUpdates,
@@ -31,7 +31,35 @@ import {
   AlertNotificationPayload,
 } from '@/services/notificationAlertService';
 
-LogBox.ignoreAllLogs(true);
+const PROTECTED_TOP_SEGMENTS = new Set(['(faculty)', '(student)', '(admin)', 'notifications', 'lab']);
+
+function AuthNavigationGuard() {
+  const { isAuthenticated, isLoaded } = useSession();
+  const segments = useSegments();
+  const rootNavigationState = useRootNavigationState();
+  const router = useRouter();
+  const redirectingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isLoaded || !rootNavigationState?.key) {
+      return;
+    }
+    const topSegment = segments[0] as string | undefined;
+    if (!isAuthenticated && topSegment && PROTECTED_TOP_SEGMENTS.has(topSegment)) {
+      if (!redirectingRef.current) {
+        redirectingRef.current = true;
+        if (router.canDismiss()) {
+          router.dismissAll();
+        }
+        router.replace('/' as any);
+      }
+    } else {
+      redirectingRef.current = false;
+    }
+  }, [isAuthenticated, isLoaded, rootNavigationState?.key, segments, router]);
+
+  return null;
+}
 
 function UnsupportedDeviceScreen() {
   return (
@@ -278,6 +306,7 @@ export default function RootLayout() {
   return (
     <SafeAreaProvider>
       <StatusBar style="dark" />
+      <AuthNavigationGuard />
       <Stack
         screenOptions={{
           headerShown: false,

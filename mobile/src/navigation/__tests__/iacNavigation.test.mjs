@@ -4,25 +4,23 @@ import assert from 'node:assert/strict';
 
 function resolveTargetRoute(user) {
   const role = user?.role ? user.role.toUpperCase() : '';
+  const perms = Array.isArray(user?.permissions) ? user.permissions : [];
 
-  // 1. Explicit Student role or student self-enrollment always routes to student workspace
-  if (role === 'STUDENT' || (user?.permissions?.some(p => p === 'biometrics.enroll.self') && !user?.permissions?.some(p => p === 'attendance.session.start'))) {
+  if (role === 'STUDENT' || (perms.some(p => p === 'biometrics.enroll.self') && !perms.some(p => p === 'attendance.session.start'))) {
     return '/(student)';
   }
-
-  // 2. Direct attendance conduct capabilities (Faculty, TAs)
-  if (user?.permissions?.some(p => p === 'attendance.session.start' || p === 'attendance.session.create') || role === 'FACULTY') {
-    return '/(faculty)';
-  }
-
-  // 3. Central & Campus Administration
-  if (user?.permissions?.some(p => p.startsWith('institution.') || p.startsWith('campus.') || p.startsWith('academic_structure.')) || role === 'ADMIN') {
+  if (
+    role === 'ADMIN' ||
+    perms.some(p => p.startsWith('institution.') || p.startsWith('campus.') || p.startsWith('access_control.'))
+  ) {
     return '/(admin)';
   }
-
-  // 4. Fallback based on legacy role
-  if (role === 'ADMIN') return '/(admin)';
-  if (role === 'STUDENT') return '/(student)';
+  if (perms.some(p => p === 'attendance.session.start' || p === 'attendance.session.create') || role === 'FACULTY') {
+    return '/(faculty)';
+  }
+  if (perms.some(p => p.startsWith('academic_structure.'))) {
+    return '/(admin)';
+  }
   return '/(faculty)';
 }
 
@@ -64,6 +62,15 @@ describe('IAC v1 Dynamic Route Resolution', () => {
         ],
       }),
       '/(student)'
+    );
+  });
+  it('routes admin-tier users who also hold attendance.session.start to admin', () => {
+    assert.equal(
+      resolveTargetRoute({
+        role: 'ADMIN',
+        permissions: ['institution.manage', 'attendance.session.start'],
+      }),
+      '/(admin)'
     );
   });
   it('falls back to legacy role if permissions empty', () => {

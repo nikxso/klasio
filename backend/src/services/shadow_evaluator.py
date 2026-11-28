@@ -50,8 +50,7 @@ def derive_actor_pseudonym(actor_user_id: uuid.UUID) -> str:
 
 @dataclass(frozen=True)
 class ShadowObservation:
-    actor_user_id: str
-    actor_pseudonym: str  # Privacy-hardened HMAC-SHA256 pseudonym; no raw matriculation/employee ID
+    actor_pseudonym: str  # Privacy-hardened HMAC-SHA256 pseudonym; no raw user/matriculation/employee ID
     institution_id: str
     permission_code: str
     resource_type: Optional[str]
@@ -73,14 +72,17 @@ class ShadowObservation:
         return self.actor_pseudonym
 
 
+_SHARED_OBSERVATIONS: List[ShadowObservation] = []
+
+
 class ShadowAuthorizationEvaluator:
     """Non-intrusive shadow evaluator for zero-impact authorization telemetry."""
 
     def __init__(self, db: AsyncSession):
         self.db = db
         self.evaluator = AuthorizationEvaluator(db)
-        # In-memory buffer for test inspection and metrics collection
-        self._recent_observations: List[ShadowObservation] = []
+        # Shared ring buffer so per-request instances retain telemetry observations
+        self._recent_observations = _SHARED_OBSERVATIONS
 
     async def shadow_evaluate(
         self,
@@ -153,7 +155,6 @@ class ShadowAuthorizationEvaluator:
                 mismatch_cat = "UNEXPECTED_GRANT"
 
         obs = ShadowObservation(
-            actor_user_id=str(actor_user_id),
             actor_pseudonym=derive_actor_pseudonym(actor_user_id),
             institution_id=str(institution_id),
             permission_code=permission_code,
@@ -204,7 +205,6 @@ class ShadowAuthorizationEvaluator:
         cid = correlation_id or f"shadow-skip-{uuid.uuid4().hex[:12]}"
         now = datetime.now(timezone.utc)
         obs = ShadowObservation(
-            actor_user_id=str(actor_user_id),
             actor_pseudonym=derive_actor_pseudonym(actor_user_id),
             institution_id=str(institution_id) if institution_id else "UNRESOLVED",
             permission_code=permission_code or "SKIPPED",

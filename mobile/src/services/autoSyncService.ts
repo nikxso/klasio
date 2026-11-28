@@ -45,16 +45,19 @@ export async function runAutoSync(triggerReason: string = 'manual'): Promise<{
     }
 
     // 1. Process outbound attendance synchronization queue (sessions, cancellations, amendments)
-    try {
-      const syncRes = await AttendanceSyncWorker.processPendingQueue(
-        undefined,
-        token || undefined,
-        undefined,
-        true
-      );
-      sessionsSynced = syncRes.succeeded;
-    } catch (e) {
-      // Offline / transient network error during attendance sync
+    if (user?.id && token) {
+      try {
+        const syncRes = await AttendanceSyncWorker.processPendingQueue(
+          undefined,
+          token || undefined,
+          undefined,
+          true,
+          user.id
+        );
+        sessionsSynced = syncRes.succeeded;
+      } catch (e) {
+        // Offline / transient network error during attendance sync
+      }
     }
 
     // 2. Synchronize pending student attendance mistake reports / grievances

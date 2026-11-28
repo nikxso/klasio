@@ -35,6 +35,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from scripts.seed_catalog import seed_development_catalog
 from src.core.security import create_access_token
+from src.models.access_control import (
+    AssignmentStatus,
+    DEFAULT_INSTITUTION_ID,
+    InstitutionMembership,
+    MembershipStatus,
+    RoleAssignment,
+    RoleAssignmentScope,
+    RoleScopeType,
+    RoleTemplate,
+)
 from src.models.academic import AcademicTerm, ClassSection, Department, Subject
 from src.models.assignment import DelegationStatus, SubstituteDelegation, TeachingAssignment
 from src.models.attendance import AttendanceRecord, AttendanceSession, AttendanceStatus, MarkSource
@@ -62,6 +72,55 @@ async def security_context(db_session: AsyncSession):
     # Resolve users
     users_res = await db_session.execute(select(User))
     users_by_id = {u.institutional_id: u for u in users_res.scalars().all()}
+
+    # Ensure admin_meera holds an explicit CENTRAL_INSTITUTION_ADMIN RoleAssignment + INSTITUTION scope
+    admin_user = users_by_id["admin_meera"]
+    inst_uuid = uuid.UUID(DEFAULT_INSTITUTION_ID)
+    admin_mem = (
+        await db_session.execute(
+            select(InstitutionMembership).where(
+                InstitutionMembership.user_id == admin_user.id,
+                InstitutionMembership.institution_id == inst_uuid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not admin_mem:
+        admin_mem = InstitutionMembership(
+            institution_id=inst_uuid,
+            user_id=admin_user.id,
+            status=MembershipStatus.ACTIVE,
+        )
+        db_session.add(admin_mem)
+        await db_session.flush()
+    admin_tpl = (
+        await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == "CENTRAL_INSTITUTION_ADMIN"))
+    ).scalar_one_or_none()
+    if admin_tpl:
+        existing_ra = (
+            await db_session.execute(
+                select(RoleAssignment).where(
+                    RoleAssignment.membership_id == admin_mem.id,
+                    RoleAssignment.role_template_id == admin_tpl.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not existing_ra:
+            ra = RoleAssignment(
+                institution_id=inst_uuid,
+                membership_id=admin_mem.id,
+                role_template_id=admin_tpl.id,
+                status=AssignmentStatus.ACTIVE,
+            )
+            db_session.add(ra)
+            await db_session.flush()
+            db_session.add(
+                RoleAssignmentScope(
+                    role_assignment_id=ra.id,
+                    institution_id=inst_uuid,
+                    scope_type=RoleScopeType.INSTITUTION,
+                )
+            )
+            await db_session.flush()
 
     # Resolve teaching assignments
     ta_res = await db_session.execute(select(TeachingAssignment))

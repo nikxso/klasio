@@ -29,25 +29,31 @@ import { RoleAssignmentInfo, SessionStore } from '@/storage/sessionStore';
 
 export function resolveTargetRoute(user?: { permissions?: string[]; role?: string } | null): string {
   const role = user?.role ? user.role.toUpperCase() : '';
+  const perms = Array.isArray(user?.permissions) ? user.permissions : [];
 
   // 1. Explicit Student role or student self-enrollment always routes to student workspace
-  if (role === 'STUDENT' || (user?.permissions?.some(p => p === 'biometrics.enroll.self') && !user?.permissions?.some(p => p === 'attendance.session.start'))) {
+  if (role === 'STUDENT' || (perms.some(p => p === 'biometrics.enroll.self') && !perms.some(p => p === 'attendance.session.start'))) {
     return '/(student)';
   }
 
-  // 2. Direct attendance conduct capabilities (Faculty, TAs)
-  if (user?.permissions?.some(p => p === 'attendance.session.start' || p === 'attendance.session.create') || role === 'FACULTY') {
-    return '/(faculty)';
-  }
-
-  // 3. Central & Campus Administration
-  if (user?.permissions?.some(p => p.startsWith('institution.') || p.startsWith('campus.') || p.startsWith('academic_structure.')) || role === 'ADMIN') {
+  // 2. Admin-tier users (even if they also hold attendance.session.start) route to admin console
+  if (
+    role === 'ADMIN' ||
+    perms.some(p => p.startsWith('institution.') || p.startsWith('campus.') || p.startsWith('access_control.'))
+  ) {
     return '/(admin)';
   }
 
-  // 4. Fallback based on legacy role
-  if (role === 'ADMIN') return '/(admin)';
-  if (role === 'STUDENT') return '/(student)';
+  // 3. Direct attendance conduct capabilities (Faculty, TAs, HoD dual-role)
+  if (perms.some(p => p === 'attendance.session.start' || p === 'attendance.session.create') || role === 'FACULTY') {
+    return '/(faculty)';
+  }
+
+  // 4. Pure academic coordinators without session conduct
+  if (perms.some(p => p.startsWith('academic_structure.'))) {
+    return '/(admin)';
+  }
+
   return '/(faculty)';
 }
 
@@ -65,7 +71,9 @@ export default function LoginScreen() {
     let isMounted = true;
     async function checkExistingSession() {
       try {
-        const session = SessionStore.getSession() || (await SessionStore.initFromStorage());
+        const session = SessionStore.isInitialized()
+          ? SessionStore.getSession()
+          : await SessionStore.initFromStorage();
         if (session?.user && session?.token && isMounted) {
           const targetRoute = resolveTargetRoute(session.user);
           router.replace(targetRoute as any);
@@ -144,8 +152,15 @@ export default function LoginScreen() {
           roleAssignments,
         };
 
+        const expiresAt =
+          typeof data.expires_in === 'number' && data.expires_in > 0
+            ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+            : undefined;
+
         await SessionStore.setSession({
           token: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt,
           user: authUser,
         });
         setLoading(false);
@@ -167,22 +182,7 @@ export default function LoginScreen() {
       }
     } catch (e) {
       console.warn('[AUTH] Offline/connection error during login:', e);
-      const cached = await SessionStore.initFromStorage();
-      if (cached?.user) {
-        // Enforce strict identity matching: never restore a cached session belonging to a different user!
-        const requestedId = identifier.trim().toLowerCase();
-        const cachedInstId = (cached.user.institutionalId || '').toLowerCase();
-        const cachedEmail = (cached.user.email || '').toLowerCase();
-        const cachedId = (cached.user.id || '').toLowerCase();
-
-        if (requestedId === cachedInstId || requestedId === cachedEmail || requestedId === cachedId) {
-          setLoading(false);
-          const targetRoute = resolveTargetRoute(cached.user);
-          router.replace(targetRoute as any);
-          return;
-        }
-      }
-      setAuthError('Unable to connect to attendance server. Please check your network connection.');
+      setAuthError('Unable to connect to attendance server. Please check your network connection and try again.');
       setLoading(false);
       return;
     }

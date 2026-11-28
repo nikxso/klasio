@@ -138,8 +138,8 @@ describe('SessionStore IAC v1', () => {
       },
     });
 
-    assert.equal(SessionStore.canScanAttendance(), true); // user.role is FACULTY
-    assert.equal(SessionStore.canApproveDelegation(), true); // has delegation.approve and DEPARTMENT_HEAD role
+    assert.equal(SessionStore.canScanAttendance(), false); // explicit permissions list governs; delegation.approve does not grant attendance.session.start
+    assert.equal(SessionStore.canApproveDelegation(), true); // has delegation.approve
 
     // 2. Central Admin without attendance scan permission
     await SessionStore.setSession({
@@ -162,7 +162,7 @@ describe('SessionStore IAC v1', () => {
     });
 
     assert.equal(SessionStore.canScanAttendance(), false);
-    assert.equal(SessionStore.canApproveDelegation(), true); // matches CENTRAL_INSTITUTION_ADMIN
+    assert.equal(SessionStore.canApproveDelegation(), false); // explicit permissions list governs; institution.manage does not grant delegation.approve
 
     // 3. Student
     await SessionStore.setSession({
@@ -269,6 +269,48 @@ describe('SessionStore IAC v1', () => {
     assert.equal(afterClear, null);
 
     // Reset database override after test
+    SessionStore.setDatabase(null);
+  });
+
+  it('isolates hasPendingSync(userId) per actor_user_id and wipes user-scoped caches on clearSession', async () => {
+    const db = createInMemoryDb();
+    db.prepare(
+      "INSERT INTO sync_queue (client_session_uuid, operation_type, endpoint_path, payload_json, actor_user_id, sync_status, created_at, updated_at) VALUES ('s-a', 'SESSION_SYNC', '/api/v1/sessions', '{}', 'user-a', 'PENDING', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z');"
+    ).run();
+    db.prepare(
+      "INSERT INTO sync_queue (client_session_uuid, operation_type, endpoint_path, payload_json, actor_user_id, sync_status, created_at, updated_at) VALUES ('s-b', 'SESSION_SYNC', '/api/v1/sessions', '{}', 'user-b', 'PENDING', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z');"
+    ).run();
+    db.prepare(
+      "INSERT INTO cached_notifications (id, recipient_user_id, category, priority, title, message, created_at) VALUES ('n-1', 'user-a', 'SYSTEM', 'NORMAL', 'Title', 'Body', '2026-11-28T00:00:00Z');"
+    ).run();
+
+    SessionStore.setDatabase(db);
+    await SessionStore.setSession({
+      token: 'jwt-user-a',
+      refreshToken: 'ref-user-a',
+      user: {
+        id: 'user-a',
+        institutionalId: 'FAC-A',
+        email: 'a@klasio.edu',
+        fullName: 'User A',
+        role: 'FACULTY',
+      },
+    });
+
+    assert.equal(await SessionStore.hasPendingSync('user-a'), 1);
+    assert.equal(await SessionStore.hasPendingSync('user-b'), 1);
+    assert.equal(await SessionStore.hasPendingSync('user-c'), 0);
+
+    // Token must not be stored in plaintext in SQLite local_auth_session
+    const authRow = db.prepare('SELECT token FROM local_auth_session WHERE id = 1;').get();
+    assert.equal(authRow.token, 'REDACTED_IN_SECURESTORE');
+
+    await SessionStore.clearSession(true);
+
+    const notifCount = db.prepare('SELECT COUNT(*) as c FROM cached_notifications;').get().c;
+    assert.equal(notifCount, 0, 'User-scoped cached_notifications must be wiped on clearSession');
+    // Pending sync items remain preserved for user-a
+    assert.equal(await SessionStore.hasPendingSync('user-a'), 1);
     SessionStore.setDatabase(null);
   });
 });

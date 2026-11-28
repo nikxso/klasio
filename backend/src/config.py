@@ -20,7 +20,11 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "insecure-development-secret-key-change-in-production-min-32-chars-long"
     SHADOW_PSEUDONYM_KEY: Optional[str] = None
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 300
+    LOGIN_LOCKOUT_SECONDS: int = 900
 
     # CORS Configuration
     CORS_ORIGINS: Union[list[str], str] = ["*"]
@@ -46,6 +50,14 @@ class Settings(BaseSettings):
                 )
             if env == "production" and self.DEBUG:
                 raise ValueError("DEBUG mode must be disabled in production environment.")
+            if not self.CORS_ORIGINS or "*" in self.CORS_ORIGINS:
+                raise ValueError(
+                    f"Wildcard CORS_ORIGINS ('*') is not permitted in '{self.ENVIRONMENT}' environment."
+                )
+            if "atten_user:atten_password" in self.DATABASE_URL:
+                raise ValueError(
+                    f"Default DATABASE_URL credentials are not permitted in '{self.ENVIRONMENT}' environment."
+                )
             if self.ENABLE_SHADOW_AUTHORIZATION:
                 if not self.SHADOW_PSEUDONYM_KEY or len(self.SHADOW_PSEUDONYM_KEY) < 32:
                     raise ValueError(

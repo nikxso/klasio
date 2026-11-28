@@ -1,5 +1,5 @@
 from src.models.base import Base, TimestampMixin
-from src.models.user import User, UserRole, AccountStatus
+from src.models.user import User, UserRole, AccountStatus, RefreshToken, RevokedToken
 from src.models.academic import (
     Department,
     AcademicTerm,
@@ -73,6 +73,8 @@ __all__ = [
     "User",
     "UserRole",
     "AccountStatus",
+    "RefreshToken",
+    "RevokedToken",
     "Department",
     "AcademicTerm",
     "Subject",

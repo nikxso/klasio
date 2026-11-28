@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.models.user import User, AccountStatus
 from src.models.academic import Department, AcademicTerm, ClassSection, Subject
 from src.models.assignment import TeachingAssignment
+from src.models.attendance import AttendanceSession, StudentAttendanceRequest
 from src.models.enrollment import StudentEnrollment
 from src.models.access_control import (
     Institution,
@@ -244,6 +245,7 @@ class AuthorizationEvaluator:
                     RoleAssignment.membership_id == membership.id,
                     RoleAssignment.institution_id == institution_id,
                     RoleAssignment.status == AssignmentStatus.ACTIVE,
+                    RoleTemplate.is_active.is_(True),
                     or_(
                         Permission.code == permission_code,
                         Permission.code == effective_permission,
@@ -315,11 +317,12 @@ class AuthorizationEvaluator:
                 ):
                     continue
 
-            # Grantor assignment must also be active, valid, not INSTITUTION_OWNER, and belonging to an ACTIVE member
+            # Grantor assignment must also be active, valid, not INSTITUTION_OWNER, and belonging to an ACTIVE member & ACTIVE user
             grantor_stmt = (
                 select(RoleAssignment)
                 .join(RoleTemplate, RoleAssignment.role_template_id == RoleTemplate.id)
                 .join(InstitutionMembership, RoleAssignment.membership_id == InstitutionMembership.id)
+                .join(User, InstitutionMembership.user_id == User.id)
                 .join(role_permissions, RoleTemplate.id == role_permissions.c.role_template_id)
                 .join(Permission, role_permissions.c.permission_id == Permission.id)
                 .where(
@@ -328,6 +331,8 @@ class AuthorizationEvaluator:
                         RoleAssignment.institution_id == institution_id,
                         RoleAssignment.status == AssignmentStatus.ACTIVE,
                         InstitutionMembership.status == MembershipStatus.ACTIVE,
+                        User.account_status == AccountStatus.ACTIVE,
+                        RoleTemplate.is_active.is_(True),
                         RoleTemplate.code != "INSTITUTION_OWNER",
                         or_(
                             Permission.code == permission_code,
@@ -452,24 +457,28 @@ class AuthorizationEvaluator:
         resource_id: uuid.UUID,
         institution_id: uuid.UUID,
     ) -> tuple[bool, Optional[str]]:
-        """Verify that the target resource belongs to the evaluated institution."""
+        """Verify that the target resource belongs to the evaluated institution (fail-closed)."""
         rtype = resource_type.upper()
         if rtype == "CAMPUS":
             c = (await self.db.execute(select(Campus).where(Campus.id == resource_id))).scalar_one_or_none()
             if not c or c.institution_id != institution_id:
                 return False, f"Campus '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
         elif rtype == "DEPARTMENT":
             d = (await self.db.execute(select(Department).where(Department.id == resource_id))).scalar_one_or_none()
             if not d or d.institution_id != institution_id:
                 return False, f"Department '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
         elif rtype == "ACADEMIC_TERM":
             t = (await self.db.execute(select(AcademicTerm).where(AcademicTerm.id == resource_id))).scalar_one_or_none()
             if not t or t.institution_id != institution_id:
                 return False, f"AcademicTerm '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
         elif rtype == "CLASS_SECTION":
             s = (await self.db.execute(select(ClassSection).where(ClassSection.id == resource_id))).scalar_one_or_none()
             if not s or s.institution_id != institution_id:
                 return False, f"ClassSection '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
         elif rtype == "TEACHING_ASSIGNMENT":
             inst_id = (await self.db.execute(
                 select(ClassSection.institution_id)
@@ -478,6 +487,22 @@ class AuthorizationEvaluator:
             )).scalar_one_or_none()
             if not inst_id or inst_id != institution_id:
                 return False, f"TeachingAssignment '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
+        elif rtype == "ATTENDANCE_SESSION":
+            sess = (await self.db.execute(select(AttendanceSession).where(AttendanceSession.id == resource_id))).scalar_one_or_none()
+            if not sess or sess.institution_id != institution_id:
+                return False, f"AttendanceSession '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
+        elif rtype == "DELEGATION":
+            delg = (await self.db.execute(select(Delegation).where(Delegation.id == resource_id))).scalar_one_or_none()
+            if not delg or delg.institution_id != institution_id:
+                return False, f"Delegation '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
+        elif rtype == "STUDENT_ATTENDANCE_REQUEST":
+            req = (await self.db.execute(select(StudentAttendanceRequest).where(StudentAttendanceRequest.id == resource_id))).scalar_one_or_none()
+            if not req or req.institution_id != institution_id:
+                return False, f"StudentAttendanceRequest '{resource_id}' does not belong to institution '{institution_id}'"
+            return True, None
         elif rtype == "STUDENT":
             m = (await self.db.execute(
                 select(InstitutionMembership).where(
@@ -490,7 +515,224 @@ class AuthorizationEvaluator:
             )).scalar_one_or_none()
             if not m:
                 return False, f"Student user '{resource_id}' is not an active member of institution '{institution_id}'"
-        return True, None
+            return True, None
+        return False, f"Unsupported resource type: {resource_type}"
+
+    async def _scope_covers_resource(
+        self,
+        scope: Any,
+        rtype: str,
+        resource_id: uuid.UUID,
+    ) -> bool:
+        """Shared scope containment check for RoleAssignmentScope and DelegationScope."""
+        if scope.scope_type == RoleScopeType.INSTITUTION:
+            return True
+
+        if scope.scope_type == RoleScopeType.CAMPUS:
+            if rtype == "CAMPUS" and scope.campus_id == resource_id:
+                return True
+            if rtype == "CLASS_SECTION":
+                sec_campus_id = (await self.db.execute(select(ClassSection.campus_id).where(ClassSection.id == resource_id))).scalar_one_or_none()
+                return sec_campus_id == scope.campus_id
+            if rtype == "TEACHING_ASSIGNMENT":
+                ta_campus_id = (await self.db.execute(
+                    select(ClassSection.campus_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .where(TeachingAssignment.id == resource_id)
+                )).scalar_one_or_none()
+                return ta_campus_id == scope.campus_id
+            if rtype == "ATTENDANCE_SESSION":
+                sess_campus_id = (await self.db.execute(
+                    select(ClassSection.campus_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .join(AttendanceSession, AttendanceSession.teaching_assignment_id == TeachingAssignment.id)
+                    .where(AttendanceSession.id == resource_id)
+                )).scalar_one_or_none()
+                return sess_campus_id == scope.campus_id
+            if rtype == "STUDENT_ATTENDANCE_REQUEST":
+                req_campus_id = (await self.db.execute(
+                    select(ClassSection.campus_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .join(StudentAttendanceRequest, StudentAttendanceRequest.teaching_assignment_id == TeachingAssignment.id)
+                    .where(StudentAttendanceRequest.id == resource_id)
+                )).scalar_one_or_none()
+                return req_campus_id == scope.campus_id
+            if rtype == "DELEGATION":
+                return await self._delegation_contained_in_scope(resource_id, scope)
+            return False
+
+        if scope.scope_type == RoleScopeType.DEPARTMENT:
+            if rtype == "DEPARTMENT" and scope.department_id == resource_id:
+                return True
+            if rtype == "CLASS_SECTION":
+                sec_dept_id = (await self.db.execute(select(ClassSection.department_id).where(ClassSection.id == resource_id))).scalar_one_or_none()
+                return sec_dept_id == scope.department_id
+            if rtype == "TEACHING_ASSIGNMENT":
+                ta_dept_id = (await self.db.execute(
+                    select(ClassSection.department_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .where(TeachingAssignment.id == resource_id)
+                )).scalar_one_or_none()
+                return ta_dept_id == scope.department_id
+            if rtype == "ATTENDANCE_SESSION":
+                sess_dept_id = (await self.db.execute(
+                    select(ClassSection.department_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .join(AttendanceSession, AttendanceSession.teaching_assignment_id == TeachingAssignment.id)
+                    .where(AttendanceSession.id == resource_id)
+                )).scalar_one_or_none()
+                return sess_dept_id == scope.department_id
+            if rtype == "STUDENT_ATTENDANCE_REQUEST":
+                req_dept_id = (await self.db.execute(
+                    select(ClassSection.department_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .join(StudentAttendanceRequest, StudentAttendanceRequest.teaching_assignment_id == TeachingAssignment.id)
+                    .where(StudentAttendanceRequest.id == resource_id)
+                )).scalar_one_or_none()
+                return req_dept_id == scope.department_id
+            if rtype == "DELEGATION":
+                return await self._delegation_contained_in_scope(resource_id, scope)
+            return False
+
+        if scope.scope_type == RoleScopeType.ACADEMIC_TERM:
+            if rtype == "ACADEMIC_TERM" and scope.academic_term_id == resource_id:
+                return True
+            if rtype == "CLASS_SECTION":
+                sec_term_id = (await self.db.execute(select(ClassSection.academic_term_id).where(ClassSection.id == resource_id))).scalar_one_or_none()
+                return sec_term_id == scope.academic_term_id
+            if rtype == "ATTENDANCE_SESSION":
+                sess_term_id = (await self.db.execute(
+                    select(ClassSection.academic_term_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .join(AttendanceSession, AttendanceSession.teaching_assignment_id == TeachingAssignment.id)
+                    .where(AttendanceSession.id == resource_id)
+                )).scalar_one_or_none()
+                return sess_term_id == scope.academic_term_id
+            if rtype == "STUDENT_ATTENDANCE_REQUEST":
+                req_term_id = (await self.db.execute(
+                    select(ClassSection.academic_term_id)
+                    .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
+                    .join(StudentAttendanceRequest, StudentAttendanceRequest.teaching_assignment_id == TeachingAssignment.id)
+                    .where(StudentAttendanceRequest.id == resource_id)
+                )).scalar_one_or_none()
+                return req_term_id == scope.academic_term_id
+            return False
+
+        if scope.scope_type == RoleScopeType.CLASS_SECTION:
+            if rtype == "CLASS_SECTION" and scope.class_section_id == resource_id:
+                return True
+            if rtype == "TEACHING_ASSIGNMENT":
+                sec_id = (await self.db.execute(
+                    select(TeachingAssignment.class_section_id).where(TeachingAssignment.id == resource_id)
+                )).scalar_one_or_none()
+                return sec_id == scope.class_section_id
+            if rtype == "ATTENDANCE_SESSION":
+                sec_id = (await self.db.execute(
+                    select(TeachingAssignment.class_section_id)
+                    .join(AttendanceSession, AttendanceSession.teaching_assignment_id == TeachingAssignment.id)
+                    .where(AttendanceSession.id == resource_id)
+                )).scalar_one_or_none()
+                return sec_id == scope.class_section_id
+            if rtype == "STUDENT_ATTENDANCE_REQUEST":
+                sec_id = (await self.db.execute(
+                    select(TeachingAssignment.class_section_id)
+                    .join(StudentAttendanceRequest, StudentAttendanceRequest.teaching_assignment_id == TeachingAssignment.id)
+                    .where(StudentAttendanceRequest.id == resource_id)
+                )).scalar_one_or_none()
+                return sec_id == scope.class_section_id
+            if rtype == "DELEGATION":
+                return await self._delegation_contained_in_scope(resource_id, scope)
+            if rtype == "STUDENT":
+                enr = (await self.db.execute(
+                    select(StudentEnrollment).where(
+                        and_(
+                            StudentEnrollment.class_section_id == scope.class_section_id,
+                            StudentEnrollment.student_user_id == resource_id,
+                        )
+                    )
+                )).scalar_one_or_none()
+                return enr is not None
+            return False
+
+        if scope.scope_type == RoleScopeType.TEACHING_ASSIGNMENT:
+            if rtype == "TEACHING_ASSIGNMENT" and scope.teaching_assignment_id == resource_id:
+                return True
+            if rtype == "ATTENDANCE_SESSION":
+                ta_id = (await self.db.execute(
+                    select(AttendanceSession.teaching_assignment_id).where(AttendanceSession.id == resource_id)
+                )).scalar_one_or_none()
+                return ta_id == scope.teaching_assignment_id
+            if rtype == "STUDENT_ATTENDANCE_REQUEST":
+                ta_id = (await self.db.execute(
+                    select(StudentAttendanceRequest.teaching_assignment_id).where(StudentAttendanceRequest.id == resource_id)
+                )).scalar_one_or_none()
+                return ta_id == scope.teaching_assignment_id
+            if rtype == "DELEGATION":
+                return await self._delegation_contained_in_scope(resource_id, scope)
+            return False
+
+        if scope.scope_type == RoleScopeType.STUDENT:
+            if rtype == "STUDENT" and scope.student_user_id == resource_id:
+                return True
+            if rtype == "STUDENT_ATTENDANCE_REQUEST":
+                stu_id = (await self.db.execute(
+                    select(StudentAttendanceRequest.student_user_id).where(StudentAttendanceRequest.id == resource_id)
+                )).scalar_one_or_none()
+                return stu_id == scope.student_user_id
+            return False
+
+        return False
+
+    async def _delegation_contained_in_scope(
+        self,
+        delegation_id: uuid.UUID,
+        actor_scope: Any,
+    ) -> bool:
+        """Check whether a Delegation's target scopes are contained within actor_scope."""
+        target_scopes = (await self.db.execute(
+            select(DelegationScope).where(DelegationScope.delegation_id == delegation_id)
+        )).scalars().all()
+
+        if not target_scopes:
+            delg = (await self.db.execute(
+                select(Delegation).where(Delegation.id == delegation_id)
+            )).scalar_one_or_none()
+            if not delg:
+                return False
+            target_scopes = (await self.db.execute(
+                select(RoleAssignmentScope).where(
+                    RoleAssignmentScope.role_assignment_id == delg.grantor_role_assignment_id
+                )
+            )).scalars().all()
+
+        if not target_scopes:
+            return False
+
+        for ts in target_scopes:
+            if ts.scope_type == RoleScopeType.CAMPUS and ts.campus_id:
+                if actor_scope.scope_type == RoleScopeType.CAMPUS and actor_scope.campus_id == ts.campus_id:
+                    return True
+            elif ts.scope_type == RoleScopeType.DEPARTMENT and ts.department_id:
+                if actor_scope.scope_type == RoleScopeType.DEPARTMENT and actor_scope.department_id == ts.department_id:
+                    return True
+                if actor_scope.scope_type == RoleScopeType.CAMPUS:
+                    dc = (await self.db.execute(
+                        select(department_campuses.c.department_id).where(
+                            and_(
+                                department_campuses.c.department_id == ts.department_id,
+                                department_campuses.c.campus_id == actor_scope.campus_id,
+                            )
+                        )
+                    )).scalar_one_or_none()
+                    if dc:
+                        return True
+            elif ts.scope_type == RoleScopeType.CLASS_SECTION and ts.class_section_id:
+                if await self._scope_covers_resource(actor_scope, "CLASS_SECTION", ts.class_section_id):
+                    return True
+            elif ts.scope_type == RoleScopeType.TEACHING_ASSIGNMENT and ts.teaching_assignment_id:
+                if await self._scope_covers_resource(actor_scope, "TEACHING_ASSIGNMENT", ts.teaching_assignment_id):
+                    return True
+        return False
 
     async def _check_assignment_scope(
         self,
@@ -516,87 +758,9 @@ class AuthorizationEvaluator:
             return False, "Institutional-level operation requires INSTITUTION scope"
 
         rtype = resource_type.upper()
-
         for s in scopes:
-            # 1. INSTITUTION scope covers all descendant resources within the institution
-            if s.scope_type == RoleScopeType.INSTITUTION:
+            if await self._scope_covers_resource(s, rtype, resource_id):
                 return True, None
-
-            # 2. CAMPUS scope
-            if s.scope_type == RoleScopeType.CAMPUS:
-                if rtype == "CAMPUS" and s.campus_id == resource_id:
-                    return True, None
-                if rtype == "CLASS_SECTION":
-                    sec = (await self.db.execute(select(ClassSection).where(ClassSection.id == resource_id))).scalar_one_or_none()
-                    if sec and sec.campus_id == s.campus_id:
-                        return True, None
-                if rtype == "TEACHING_ASSIGNMENT":
-                    ta_campus_id = (await self.db.execute(
-                        select(ClassSection.campus_id)
-                        .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
-                        .where(TeachingAssignment.id == resource_id)
-                    )).scalar_one_or_none()
-                    if ta_campus_id == s.campus_id:
-                        return True, None
-
-            # 3. DEPARTMENT scope
-            if s.scope_type == RoleScopeType.DEPARTMENT:
-                if rtype == "DEPARTMENT" and s.department_id == resource_id:
-                    return True, None
-                if rtype == "CLASS_SECTION":
-                    sec = (await self.db.execute(select(ClassSection).where(ClassSection.id == resource_id))).scalar_one_or_none()
-                    if sec and sec.department_id == s.department_id:
-                        return True, None
-                if rtype == "TEACHING_ASSIGNMENT":
-                    ta_dept_id = (await self.db.execute(
-                        select(ClassSection.department_id)
-                        .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
-                        .where(TeachingAssignment.id == resource_id)
-                    )).scalar_one_or_none()
-                    if ta_dept_id == s.department_id:
-                        return True, None
-
-            # 4. ACADEMIC_TERM scope
-            if s.scope_type == RoleScopeType.ACADEMIC_TERM:
-                if rtype == "ACADEMIC_TERM" and s.academic_term_id == resource_id:
-                    return True, None
-                if rtype == "CLASS_SECTION":
-                    sec = (await self.db.execute(select(ClassSection).where(ClassSection.id == resource_id))).scalar_one_or_none()
-                    if sec and sec.academic_term_id == s.academic_term_id:
-                        return True, None
-
-            # 5. CLASS_SECTION scope
-            if s.scope_type == RoleScopeType.CLASS_SECTION:
-                if rtype == "CLASS_SECTION" and s.class_section_id == resource_id:
-                    return True, None
-                if rtype == "TEACHING_ASSIGNMENT":
-                    sec_id = (await self.db.execute(
-                        select(TeachingAssignment.class_section_id).where(TeachingAssignment.id == resource_id)
-                    )).scalar_one_or_none()
-                    if sec_id == s.class_section_id:
-                        return True, None
-                if rtype == "STUDENT":
-                    # Covered if student is enrolled in this section
-                    enr = (await self.db.execute(
-                        select(StudentEnrollment).where(
-                            and_(
-                                StudentEnrollment.class_section_id == s.class_section_id,
-                                StudentEnrollment.student_user_id == resource_id,
-                            )
-                        )
-                    )).scalar_one_or_none()
-                    if enr:
-                        return True, None
-
-            # 6. TEACHING_ASSIGNMENT scope
-            if s.scope_type == RoleScopeType.TEACHING_ASSIGNMENT:
-                if rtype == "TEACHING_ASSIGNMENT" and s.teaching_assignment_id == resource_id:
-                    return True, None
-
-            # 7. STUDENT scope
-            if s.scope_type == RoleScopeType.STUDENT:
-                if rtype == "STUDENT" and s.student_user_id == resource_id:
-                    return True, None
 
         return False, "Target resource is not contained within assigned scopes"
 
@@ -624,50 +788,7 @@ class AuthorizationEvaluator:
 
         rtype = resource_type.upper()
         for s in scopes:
-            if s.scope_type == RoleScopeType.INSTITUTION:
-                return True, None
-            if s.scope_type == RoleScopeType.CAMPUS:
-                if rtype == "CAMPUS" and s.campus_id == resource_id:
-                    return True, None
-                if rtype == "CLASS_SECTION":
-                    sec_campus_id = (await self.db.execute(select(ClassSection.campus_id).where(ClassSection.id == resource_id))).scalar_one_or_none()
-                    if sec_campus_id == s.campus_id:
-                        return True, None
-                if rtype == "TEACHING_ASSIGNMENT":
-                    ta_campus_id = (await self.db.execute(
-                        select(ClassSection.campus_id)
-                        .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
-                        .where(TeachingAssignment.id == resource_id)
-                    )).scalar_one_or_none()
-                    if ta_campus_id == s.campus_id:
-                        return True, None
-            if s.scope_type == RoleScopeType.DEPARTMENT:
-                if rtype == "DEPARTMENT" and s.department_id == resource_id:
-                    return True, None
-                if rtype == "CLASS_SECTION":
-                    sec_dept_id = (await self.db.execute(select(ClassSection.department_id).where(ClassSection.id == resource_id))).scalar_one_or_none()
-                    if sec_dept_id == s.department_id:
-                        return True, None
-                if rtype == "TEACHING_ASSIGNMENT":
-                    ta_dept_id = (await self.db.execute(
-                        select(ClassSection.department_id)
-                        .join(TeachingAssignment, TeachingAssignment.class_section_id == ClassSection.id)
-                        .where(TeachingAssignment.id == resource_id)
-                    )).scalar_one_or_none()
-                    if ta_dept_id == s.department_id:
-                        return True, None
-            if s.scope_type == RoleScopeType.CLASS_SECTION:
-                if rtype == "CLASS_SECTION" and s.class_section_id == resource_id:
-                    return True, None
-                if rtype == "TEACHING_ASSIGNMENT":
-                    sec_id = (await self.db.execute(
-                        select(TeachingAssignment.class_section_id).where(TeachingAssignment.id == resource_id)
-                    )).scalar_one_or_none()
-                    if sec_id == s.class_section_id:
-                        return True, None
-            if s.scope_type == RoleScopeType.TEACHING_ASSIGNMENT and rtype == "TEACHING_ASSIGNMENT" and s.teaching_assignment_id == resource_id:
-                return True, None
-            if s.scope_type == RoleScopeType.STUDENT and rtype == "STUDENT" and s.student_user_id == resource_id:
+            if await self._scope_covers_resource(s, rtype, resource_id):
                 return True, None
 
         return False, "Target resource is not contained within delegation scopes"

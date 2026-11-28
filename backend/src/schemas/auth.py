@@ -42,6 +42,15 @@ class UserContextResponse(BaseModel):
 
 class TokenResponse(BaseModel):
     access_token: str
+    refresh_token: Optional[str] = None
     token_type: str = "bearer"
     expires_in: int
     user: UserContextResponse
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=1, description="Opaque refresh token")
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = Field(default=None, description="Optional refresh token to revoke")

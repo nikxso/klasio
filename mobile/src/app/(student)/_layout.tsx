@@ -1,12 +1,14 @@
 import React from 'react';
+import { View } from 'react-native';
 import { Stack, Redirect } from 'expo-router';
 import { useSession } from '@/hooks/useSession';
+import { Colors } from '@/theme/tokens';
 
 export default function StudentStackLayout() {
   const { isAuthenticated, isLoaded } = useSession();
 
   if (!isLoaded) {
-    return null;
+    return <View style={{ flex: 1, backgroundColor: Colors.cream }} />;
   }
 
   if (!isAuthenticated) {

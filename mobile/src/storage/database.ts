@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS sync_queue (
     client_amendment_id TEXT,
     endpoint_path TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    actor_user_id TEXT,
     actor_membership_id TEXT NOT NULL DEFAULT 'default-membership',
     authorizing_role_assignment_id TEXT,
     delegation_id TEXT,
@@ -206,6 +207,7 @@ export async function getDatabase(dbName: string = DB_NAME): Promise<SQLite.SQLi
       const migrations = [
         "ALTER TABLE sync_queue ADD COLUMN operation_type TEXT NOT NULL DEFAULT 'SESSION_SYNC';",
         "ALTER TABLE sync_queue ADD COLUMN client_amendment_id TEXT;",
+        "ALTER TABLE sync_queue ADD COLUMN actor_user_id TEXT;",
         "ALTER TABLE sync_queue ADD COLUMN actor_membership_id TEXT NOT NULL DEFAULT 'default-membership';",
         "ALTER TABLE sync_queue ADD COLUMN authorizing_role_assignment_id TEXT;",
         "ALTER TABLE sync_queue ADD COLUMN delegation_id TEXT;",
@@ -267,6 +269,7 @@ export async function initDatabase(dbName: string = DB_NAME): Promise<SQLite.SQL
   const migrations = [
     "ALTER TABLE sync_queue ADD COLUMN operation_type TEXT NOT NULL DEFAULT 'SESSION_SYNC';",
     "ALTER TABLE sync_queue ADD COLUMN client_amendment_id TEXT;",
+    "ALTER TABLE sync_queue ADD COLUMN actor_user_id TEXT;",
     "ALTER TABLE sync_queue ADD COLUMN actor_membership_id TEXT NOT NULL DEFAULT 'default-membership';",
     "ALTER TABLE sync_queue ADD COLUMN authorizing_role_assignment_id TEXT;",
     "ALTER TABLE sync_queue ADD COLUMN delegation_id TEXT;",
