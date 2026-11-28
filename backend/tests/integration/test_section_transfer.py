@@ -86,6 +86,55 @@ async def transfer_fixture(db_session: AsyncSession):
     db_session.add_all([admin, faculty_a, faculty_b, student_1])
     await db_session.flush()
 
+    from sqlalchemy import select
+    from src.models.access_control import (
+        AssignmentStatus,
+        DEFAULT_INSTITUTION_ID,
+        InstitutionMembership,
+        MembershipStatus,
+        RoleAssignment,
+        RoleAssignmentScope,
+        RoleScopeType,
+        RoleTemplate,
+    )
+    inst_uuid = uuid.UUID(DEFAULT_INSTITUTION_ID)
+    admin_mem = (
+        await db_session.execute(
+            select(InstitutionMembership).where(
+                InstitutionMembership.user_id == admin.id,
+                InstitutionMembership.institution_id == inst_uuid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not admin_mem:
+        admin_mem = InstitutionMembership(
+            institution_id=inst_uuid,
+            user_id=admin.id,
+            status=MembershipStatus.ACTIVE,
+        )
+        db_session.add(admin_mem)
+        await db_session.flush()
+    admin_tpl = (
+        await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == "CENTRAL_INSTITUTION_ADMIN"))
+    ).scalar_one_or_none()
+    if admin_tpl:
+        ra = RoleAssignment(
+            institution_id=inst_uuid,
+            membership_id=admin_mem.id,
+            role_template_id=admin_tpl.id,
+            status=AssignmentStatus.ACTIVE,
+        )
+        db_session.add(ra)
+        await db_session.flush()
+        db_session.add(
+            RoleAssignmentScope(
+                role_assignment_id=ra.id,
+                institution_id=inst_uuid,
+                scope_type=RoleScopeType.INSTITUTION,
+            )
+        )
+        await db_session.flush()
+
     ta_a = TeachingAssignment(
         faculty_user_id=faculty_a.id,
         class_section_id=sec_a.id,

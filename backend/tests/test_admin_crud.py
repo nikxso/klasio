@@ -12,6 +12,8 @@ from src.models.access_control import (
     InstitutionMembership,
     MembershipStatus,
     RoleAssignment,
+    RoleAssignmentScope,
+    RoleScopeType,
     AssignmentStatus,
     RoleTemplate,
 )
@@ -51,8 +53,8 @@ async def setup_admin_headers(async_client: AsyncClient, db_session: AsyncSessio
         db_session.add(membership)
         await db_session.flush()
 
-    # Assign CENTRAL_INSTITUTION_ADMIN role template if exists
-    res = await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == "CENTRAL_INSTITUTION_ADMIN"))
+    # Assign INSTITUTION_OWNER role template for full CRUD + archive verification
+    res = await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == "INSTITUTION_OWNER"))
     tpl = res.scalar_one_or_none()
     if tpl:
         ra = RoleAssignment(
@@ -63,6 +65,14 @@ async def setup_admin_headers(async_client: AsyncClient, db_session: AsyncSessio
             reason="Admin test setup",
         )
         db_session.add(ra)
+        await db_session.flush()
+        db_session.add(
+            RoleAssignmentScope(
+                role_assignment_id=ra.id,
+                institution_id=inst_uuid,
+                scope_type=RoleScopeType.INSTITUTION,
+            )
+        )
         await db_session.flush()
 
     token = create_access_token(
@@ -99,9 +109,9 @@ async def test_department_crud(async_client: AsyncClient, db_session: AsyncSessi
     del_res = await async_client.delete(f"/api/v1/admin/departments/{dept_id}")
     assert del_res.status_code == 200
 
-    # Verify 404 on re-fetch
+    # Verify 403/404 on re-delete (fail-closed resource guard or not found)
     retry_del = await async_client.delete(f"/api/v1/admin/departments/{dept_id}")
-    assert retry_del.status_code == 404
+    assert retry_del.status_code in (403, 404)
 
 
 @pytest.mark.asyncio

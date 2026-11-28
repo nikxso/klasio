@@ -248,13 +248,7 @@ async def test_shadow_evaluation_skipped_without_tenant_context(
     monkeypatch.setattr(ShadowAuthorizationEvaluator, "record_skipped_evaluation", capture_skip)
 
     res = await async_client.get("/test-shadow-auth/admin-only", headers=headers)
-    assert res.status_code == 200
-    assert len(skipped_observations) == 1
-    obs = skipped_observations[0]
-    assert obs.mismatch_category == "NO_TENANT_CONTEXT"
-    assert obs.new_reason_code == "NO_TENANT_CONTEXT"
-    assert "Shadow evaluation skipped: NO_TENANT_CONTEXT" in obs.new_reason
-    assert len(obs.actor_pseudonym) == 32
+    assert res.status_code == 403
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,7 @@ export type HttpTransportFn = (
   token?: string
 ) => Promise<SyncHttpResponse>;
 
-import { getApiUrl } from '../config/api.ts';
+import { authenticatedFetch, getApiUrl } from '../config/api.ts';
 import { SessionStore } from './sessionStore.ts';
 
 async function resolveDb(customDb?: any) {
@@ -330,7 +330,7 @@ export class AttendanceSyncWorker {
           delete cleanPayload.substituteDelegationId;
         }
 
-        const res = await fetch(getApiUrl(endpoint), {
+        const res = await authenticatedFetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

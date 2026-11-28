@@ -1,9 +1,20 @@
 from datetime import date
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
+from src.models.access_control import (
+    AssignmentStatus,
+    DEFAULT_INSTITUTION_ID,
+    InstitutionMembership,
+    MembershipStatus,
+    RoleAssignment,
+    RoleAssignmentScope,
+    RoleScopeType,
+    RoleTemplate,
+)
 from src.models.academic import AcademicTerm, ClassSection, Department, Subject, TermStatus
 from src.models.assignment import TeachingAssignment
 from src.models.enrollment import EnrollmentStatus, StudentEnrollment
@@ -58,6 +69,45 @@ async def test_late_admission_lifecycle_and_roster_eligibility(
     )
     db_session.add_all([admin, faculty, student_regular, student_late, dept, term])
     await db_session.flush()
+
+    import uuid
+    inst_uuid = uuid.UUID(DEFAULT_INSTITUTION_ID)
+    admin_mem = (
+        await db_session.execute(
+            select(InstitutionMembership).where(
+                InstitutionMembership.user_id == admin.id,
+                InstitutionMembership.institution_id == inst_uuid,
+            )
+        )
+    ).scalar_one_or_none()
+    if not admin_mem:
+        admin_mem = InstitutionMembership(
+            institution_id=inst_uuid,
+            user_id=admin.id,
+            status=MembershipStatus.ACTIVE,
+        )
+        db_session.add(admin_mem)
+        await db_session.flush()
+    admin_tpl = (
+        await db_session.execute(select(RoleTemplate).where(RoleTemplate.code == "CENTRAL_INSTITUTION_ADMIN"))
+    ).scalar_one_or_none()
+    if admin_tpl:
+        ra = RoleAssignment(
+            institution_id=inst_uuid,
+            membership_id=admin_mem.id,
+            role_template_id=admin_tpl.id,
+            status=AssignmentStatus.ACTIVE,
+        )
+        db_session.add(ra)
+        await db_session.flush()
+        db_session.add(
+            RoleAssignmentScope(
+                role_assignment_id=ra.id,
+                institution_id=inst_uuid,
+                scope_type=RoleScopeType.INSTITUTION,
+            )
+        )
+        await db_session.flush()
 
     subject = Subject(code="CS301-L", name="Data Structures", department_id=dept.id, credits=4)
     section = ClassSection(

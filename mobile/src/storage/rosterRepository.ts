@@ -1,4 +1,4 @@
-import { API_BASE_URL } from '../config/api.ts';
+import { authenticatedFetch } from '../config/api.ts';
 
 async function resolveDb() {
   const { getDatabase } = await import('./database.ts');
@@ -44,8 +44,7 @@ export class RosterRepository {
     sessionDate?: string
   ): Promise<CachedStudent[]> {
     const today = sessionDate || new Date().toISOString().split('T')[0];
-    const url = `${API_BASE_URL}/api/v1/faculty/assignments/${teachingAssignmentId}/roster?session_date=${today}`;
-    const res = await fetch(url, {
+    const res = await authenticatedFetch(`/api/v1/faculty/assignments/${teachingAssignmentId}/roster?session_date=${today}`, {
       headers: {
         Authorization: `Bearer ${authToken}`,
         Accept: 'application/json',

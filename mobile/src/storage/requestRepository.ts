@@ -1,6 +1,6 @@
 export type RequestState = 'Sent' | 'Being reviewed' | 'Accepted' | 'Not accepted';
 
-import { API_BASE_URL } from '../config/api';
+import { authenticatedFetch } from '../config/api';
 
 export interface CachedStudentRequest {
   id: string;
@@ -146,7 +146,7 @@ export class RequestRepository {
     let synced = 0;
     for (const row of rows) {
       try {
-        const res = await fetch(`${API_BASE_URL}/api/v1/student/requests`, {
+        const res = await authenticatedFetch('/api/v1/student/requests', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

@@ -1,5 +1,5 @@
 import { getDatabase } from './database';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 
 export interface NotificationItem {
   id: string;
@@ -33,7 +33,7 @@ export class NotificationRepository {
           url.searchParams.set('category', category);
         }
 
-        const res = await fetch(url.toString(), {
+        const res = await authenticatedFetch(url.toString(), {
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
@@ -191,7 +191,7 @@ export class NotificationRepository {
   static async getUnreadCount(userId: string, token?: string): Promise<number> {
     if (token) {
       try {
-        const res = await fetch(`${API_BASE_URL}/api/v1/notifications/unread-count`, {
+        const res = await authenticatedFetch('/api/v1/notifications/unread-count', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
@@ -229,7 +229,7 @@ export class NotificationRepository {
     const isLocal = notificationId.startsWith('local-') || notificationId.startsWith('ota-');
     if (token && !isLocal) {
       try {
-        await fetch(`${API_BASE_URL}/api/v1/notifications/${notificationId}/read`, {
+        await authenticatedFetch(`/api/v1/notifications/${notificationId}/read`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -249,7 +249,7 @@ export class NotificationRepository {
 
     if (token) {
       try {
-        await fetch(`${API_BASE_URL}/api/v1/notifications/mark-all-read`, {
+        await authenticatedFetch('/api/v1/notifications/mark-all-read', {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         });
