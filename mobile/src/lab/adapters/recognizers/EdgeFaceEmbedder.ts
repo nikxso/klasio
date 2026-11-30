@@ -12,6 +12,8 @@ import type {
   FaceCropInput,
   FaceEmbeddingResult,
   FaceEmbeddingTimings,
+  FaceBoundingBox,
+  FacialLandmarks,
   IFaceEmbedder,
   IFaceRecognizer,
   ModelManifest,
@@ -67,6 +69,40 @@ export class EdgeFaceEmbedder implements IFaceEmbedder, IFaceRecognizer {
   public async initialize(modelPath?: string): Promise<void> {
     this.modelPath = modelPath || 'mobile/src/lab/models/edgeface_xs.onnx';
     this.isInitialized = true;
+  }
+
+  public async embedCameraBatch(
+    cameraTag: number,
+    faces: Array<{
+      box: FaceBoundingBox;
+      landmarks?: FacialLandmarks;
+      mirrorSourceHorizontally?: boolean;
+    }>,
+  ): Promise<Float32Array[]> {
+    const directPerception = getDirectPerceptionModule();
+    if (!directPerception || typeof directPerception.embedFaces !== 'function') {
+      throw new Error('[EdgeFaceEmbedder] Native batched embedFaces is unavailable.');
+    }
+    const response = await directPerception.embedFaces(
+      cameraTag,
+      faces.map((face) => ({
+        box: face.box,
+        landmarks: face.landmarks || null,
+        ...(face.mirrorSourceHorizontally !== undefined
+          ? { mirrorSourceHorizontally: face.mirrorSourceHorizontally }
+          : {}),
+      })),
+    );
+    const embeddings = (response || []).map((entry: any) => {
+      if (!entry?.embedding || entry.embedding.length !== this.embeddingDimension) {
+        throw new Error(`[EdgeFaceEmbedder] Native batch returned invalid ${entry?.embedding?.length ?? 0}-D output.`);
+      }
+      return EdgeFaceEmbedder.l2Normalize(new Float32Array(entry.embedding));
+    });
+    if (embeddings.length !== faces.length) {
+      throw new Error(`[EdgeFaceEmbedder] Native batch returned ${embeddings.length} vectors for ${faces.length} faces.`);
+    }
+    return embeddings;
   }
 
   /**

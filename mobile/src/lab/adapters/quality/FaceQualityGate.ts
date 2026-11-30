@@ -94,18 +94,24 @@ export class FaceQualityGate implements IFaceQualityGate {
     const normalizedHeight = Math.max(0, box.height);
     const normalizedArea = normalizedWidth * normalizedHeight;
 
-    const baseDim = frameWidth && frameHeight ? Math.min(frameWidth, frameHeight) : 640;
-    const estimatedPixelSizePx = Math.round(Math.min(normalizedWidth, normalizedHeight) * baseDim);
+    // Detection geometry is normalized independently by frame axis. Compare it in
+    // a square 640px reference space so portrait and landscape previews behave alike.
+    const widthReference = normalizedWidth * 640;
+    const heightReference = normalizedHeight * 640;
+    const estimatedPixelSizePx = Math.round(Math.min(
+      frameWidth ? normalizedWidth * frameWidth : normalizedWidth * 640,
+      frameHeight ? normalizedHeight * frameHeight : normalizedHeight * 640
+    ));
 
     let sizeState: QualityState = 'GOOD';
     if (
-      normalizedWidth < this.config.minNormalizedWidth ||
-      normalizedHeight < this.config.minNormalizedHeight
+      widthReference < this.config.minNormalizedWidth * 640 ||
+      heightReference < this.config.minNormalizedHeight * 640
     ) {
       sizeState = 'POOR';
     } else if (
-      normalizedWidth < this.config.fairNormalizedWidth ||
-      normalizedHeight < this.config.fairNormalizedHeight
+      widthReference < this.config.fairNormalizedWidth * 640 ||
+      heightReference < this.config.fairNormalizedHeight * 640
     ) {
       sizeState = 'FAIR';
     }
@@ -113,7 +119,9 @@ export class FaceQualityGate implements IFaceQualityGate {
     // -------------------------------------------------------------------------
     // B. Bounding-Box Geometry & Aspect Ratio Evaluation
     // -------------------------------------------------------------------------
-    const aspectRatio = normalizedHeight > 0.0001 ? normalizedWidth / normalizedHeight : 1.0;
+    const aspectRatio = normalizedHeight > 0.0001
+      ? (normalizedWidth * (frameWidth || 1)) / (normalizedHeight * (frameHeight || 1))
+      : 1.0;
 
     let aspectRatioState: QualityState = 'GOOD';
     if (aspectRatio < this.config.minAspectRatio || aspectRatio > this.config.maxAspectRatio) {

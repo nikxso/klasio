@@ -20,6 +20,7 @@ export class DirectOnDeviceDetector implements IFaceDetector {
 
   private isInitialized = false;
   private cameraTag: number | null = null;
+  private mirrorInputHorizontally = false;
   private confidenceThreshold: number = 0.35;
   private lastTimings: DetailedPerceptionTimings | null = null;
 
@@ -32,12 +33,19 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     this.cameraTag = tag;
   }
 
+  public setMirrorInputHorizontally(mirror: boolean) {
+    this.mirrorInputHorizontally = mirror;
+  }
+
   public async initialize(modelPath?: string): Promise<void> {
     if (!DirectPerception) {
       console.warn('[DirectOnDeviceDetector] DirectPerception native module is not registered.');
       return;
     }
     await DirectPerception.initDetector('YuNet');
+    // Load the recognizer once, then invoke it only for confirmed tracks that
+    // are due for a fresh identity observation.
+    await DirectPerception.initRecognizer('EdgeFace-XS');
     this.isInitialized = true;
   }
 
@@ -68,7 +76,8 @@ export class DirectOnDeviceDetector implements IFaceDetector {
 
     const nativeRes = await DirectPerception.detectFacesInMemory(this.cameraTag, {
       confidenceThreshold: this.confidenceThreshold,
-      computeEmbeddings: true,
+      computeEmbeddings: false,
+      mirrorInputHorizontally: this.mirrorInputHorizontally,
     });
 
     const clientEnd = performance.now();
@@ -116,6 +125,10 @@ export class DirectOnDeviceDetector implements IFaceDetector {
       queueDepth: 0,
       isStale: false,
       frameAcquisitionMs: Math.round(nativeTimings.frameAcquisitionMs || 0),
+      preprocessMs: Math.round(nativeTimings.preprocessMs || 0),
+      yunetInferenceMs: inferMs,
+      postprocessMs: Math.round(nativeTimings.postprocessMs || 0),
+      embeddingMs: Math.round(nativeTimings.embeddingMs || 0),
       frameConversionMs: 0,       // ZERO: No file-to-Blob conversion
       networkRoundtripMs: 0,      // ZERO: No HTTP network transit
       networkTransportMs: 0,      // ZERO: In-process direct memory

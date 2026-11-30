@@ -45,6 +45,18 @@ import { GallerySyncService } from '../perception/gallerySync';
 import { RosterRepository } from '../storage/rosterRepository';
 import { SessionStore } from '../storage/sessionStore';
 import { saveReportFile } from '../services/nativePerception';
+import {
+  chooseHigherOrientationScore,
+  isEmbeddingRetryDue,
+  needsMirroredRetry,
+  recordOrientationWin,
+  recordMostRecentOrientation,
+  recordEmbeddingRetryResult,
+  resolveOrientationForMode,
+  type CameraOrientationPreference,
+  type TrackEmbeddingRetryState,
+  type OrientationWinCount,
+} from '../lab/adapters/recognizers/embeddingSchedule';
 
 export interface DetectedFaceBox {
   id: string;
@@ -85,6 +97,8 @@ export interface CalibrationLogEntry {
   top2StudentId: string | null;
   margin: number | null;
   matchState: string;
+  orientationNormalWins: number;
+  orientationMirroredWins: number;
 }
 
 export interface UseCameraDetectionOptions {
@@ -111,6 +125,10 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
   const cameraRef = useRef<Camera>(null);
   const [cameraPosition, setCameraPosition] = useState<'back' | 'front'>('back');
+  // Faculty-assisted enrollment can use either lens, so the gallery may contain
+  // both orientations. Keep this experiment OFF until device A/B evidence exists.
+  const [mirrorRearInputDebug, setMirrorRearInputDebug] = useState(false);
+  const [embeddingOrientationMode, setEmbeddingOrientationMode] = useState<'normal' | 'auto'>('auto');
   const backDevice = useCameraDevice('back');
   const frontDevice = useCameraDevice('front');
   const device = cameraPosition === 'back' ? backDevice : frontDevice;
@@ -246,7 +264,12 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
   const embedderRef = useRef<EdgeFaceEmbedder>(new EdgeFaceEmbedder());
   const [isGalleryLoaded, setIsGalleryLoaded] = useState<boolean>(false);
   const [totalRosterCount, setTotalRosterCount] = useState<number>(0);
-  const lastMatchAttemptRef = useRef<Map<number, number>>(new Map()); // trackId -> timestampMs
+  const embeddingRetryStateRef = useRef<Map<number, TrackEmbeddingRetryState>>(new Map());
+  const winningOrientationByTrackRef = useRef<Map<number, CameraOrientationPreference>>(new Map());
+  const matchedStudentByTrackRef = useRef<Map<number, string>>(new Map());
+  const winningOrientationByStudentRef = useRef<Map<string, boolean>>(new Map());
+  const mostRecentWinningOrientationByCameraRef = useRef<Map<'front' | 'back', boolean>>(new Map());
+  const orientationWinsByStudentRef = useRef<Map<string, OrientationWinCount>>(new Map());
 
   // Calibration logging mode
   const [isCalibrationMode, setIsCalibrationMode] = useState<boolean>(false);
@@ -306,6 +329,8 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
   const isDetectingRef = useRef(false);
   const lastFrameTimeRef = useRef(Date.now());
+  const lastDiagnosticUpdateMsRef = useRef(0);
+  const lastTimingUpdateMsRef = useRef(0);
 
   // Quality gate & tracker instances
   const qualityGate = useMemo(() => new FaceQualityGate(), []);
@@ -478,7 +503,10 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
       const activeTracks = tracker.step(now);
       const stats = tracker.getDiagnostics();
-      setTrackerStats(stats);
+      if (now - lastDiagnosticUpdateMsRef.current >= 250) {
+        setTrackerStats(stats);
+        lastDiagnosticUpdateMsRef.current = now;
+      }
 
       const mapped: DetectedFaceBox[] = activeTracks.map((t) => {
         const b = t.boundingBox;
@@ -575,6 +603,9 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
             if (nodeHandle) {
               directDetector.setCameraTag(nodeHandle);
             }
+            // VisionCamera mirrors the front preview, which is also the orientation
+            // used during existing front-camera enrollment. Mirror rear frames to match it.
+            directDetector.setMirrorInputHorizontally(cameraPosition === 'back' && mirrorRearInputDebug);
 
             const rawFrame: RawFrame = {
               width: viewfinderLayout.width,
@@ -627,6 +658,7 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
           if (isMounted) {
             const renderWallTime = Date.now();
             const totalE2EMs = Math.round(performance.now() - captureStart);
+            if (timings) timings.jsRenderMs = totalE2EMs;
             const ageMs = Math.round(renderWallTime - captureStartWall);
             const capToResult = timings?.captureToResultLatencyMs ?? totalE2EMs;
 
@@ -638,9 +670,6 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
             const inferMs = timings?.serverInferenceMs || (detections[0]?.latencyMs ?? 0);
             setDetectionLatencyMs(inferMs || totalE2EMs);
 
-            if (timings) {
-              setDetailedTimings(timings);
-            }
 
             const now = Date.now();
             const deltaMs = now - lastFrameTimeRef.current;
@@ -654,33 +683,39 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
             // Temporal tracker update
             if (isTrackingEnabled) {
+              // Detection boxes are normalized to the actual preview after native
+              // aspect-ratio letterboxing. Scale width quality thresholds for wide
+              // previews so a face with the same pixel width is not judged smaller.
               tracker.update(detections, captureStartWall);
               const currentStats = tracker.getDiagnostics();
-              setTrackerStats(currentStats);
+              if (captureStartWall - lastDiagnosticUpdateMsRef.current >= 250) {
+                setTrackerStats(currentStats);
+                lastDiagnosticUpdateMsRef.current = captureStartWall;
+              }
 
               const confirmedTracks = tracker.getConfirmedTracks();
               const frameCandidates: RecognitionCandidate[] = [];
+              const pendingOrientationUpdates: Array<{ studentId: string; mirrored: boolean }> = [];
 
             if (sessionGalleryRef.current.size > 0) {
               const targetRes = ANALYSIS_RESOLUTIONS[analysisPreference];
               const analysisW = targetRes.targetWidth;
               const analysisH = targetRes.targetHeight;
 
-              for (const track of confirmedTracks) {
-                const lastAttempt = lastMatchAttemptRef.current.get(track.trackId) || 0;
-                if (captureStartWall - lastAttempt < 1000) {
-                  continue;
-                }
-                lastMatchAttemptRef.current.set(track.trackId, captureStartWall);
-
+              const dueTracks = confirmedTracks
+                .filter((track) => isEmbeddingRetryDue(track, embeddingRetryStateRef.current, captureStartWall))
+                .slice(0, 4);
+              const tracksForEmbedding: typeof dueTracks = [];
+              const qualityByTrack = new Map<number, QualityAssessment>();
+              for (const track of dueTracks) {
                 const quality = qualityGate.evaluate(
                   track.boundingBox,
                   track.landmarks,
                   track.confidence,
                   undefined,
                   undefined,
-                  analysisW,
-                  analysisH
+                  Math.max(1, viewfinderLayout.width),
+                  Math.max(1, viewfinderLayout.height)
                 );
 
                 if (quality.state === 'POOR') {
@@ -698,39 +733,159 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                       top2StudentId: null,
                       margin: null,
                       matchState: 'POOR_QUALITY',
+                      orientationNormalWins: 0,
+                      orientationMirroredWins: 0,
                     };
                     calibrationLogsRef.current.push(entry);
                     setCalibrationLogsCount(calibrationLogsRef.current.length);
                   }
                   continue;
                 }
+                tracksForEmbedding.push(track);
+                qualityByTrack.set(track.trackId, quality);
+              }
 
+              let batchEmbeddings: Float32Array[] | null = null;
+              const batchCameraTag = findNodeHandle(cameraRef.current);
+              const baseMirrorCrop = cameraPosition === 'back' && mirrorRearInputDebug;
+              const mirrorCropByTrack = new Map<number, boolean>();
+              for (const track of tracksForEmbedding) {
+                const trackPreference = winningOrientationByTrackRef.current.get(track.trackId);
+                const priorStudentId = matchedStudentByTrackRef.current.get(track.trackId);
+                const studentPreference = priorStudentId
+                  ? winningOrientationByStudentRef.current.get(`${cameraPosition}:${priorStudentId}`)
+                  : undefined;
+                const preferredMirror = resolveOrientationForMode(
+                  embeddingOrientationMode,
+                  cameraPosition,
+                  trackPreference,
+                  studentPreference,
+                  mostRecentWinningOrientationByCameraRef.current.get(cameraPosition),
+                  baseMirrorCrop,
+                );
+                mirrorCropByTrack.set(track.trackId, preferredMirror);
+              }
+              if (tracksForEmbedding.length > 0 && batchCameraTag != null) {
+                const embeddingStart = performance.now();
                 try {
-                  const cropInput = {
+                  batchEmbeddings = await embedderRef.current.embedCameraBatch(
+                    batchCameraTag,
+                    tracksForEmbedding.map((track) => ({
+                      box: track.boundingBox,
+                      landmarks: track.landmarks,
+                      mirrorSourceHorizontally: mirrorCropByTrack.get(track.trackId) ?? baseMirrorCrop,
+                    })),
+                  );
+                } catch (batchError) {
+                  console.warn('[MATCHER] Batched embedding unavailable; using single-face fallback:', batchError);
+                }
+                if (timings) {
+                  timings.embeddingMs = (timings.embeddingMs || 0) + (performance.now() - embeddingStart);
+                }
+              }
+
+              // If the native batch endpoint is absent, retain the previous single-face path.
+              if (!batchEmbeddings) {
+                batchEmbeddings = [];
+                for (const track of tracksForEmbedding) {
+                  const fallback = await embedderRef.current.embed({
                     frame: {
                       width: analysisW,
                       height: analysisH,
-                      format: 'rgba' as const,
+                      format: 'rgba',
                       timestampMs: captureStartWall,
                       data: new Uint8Array(64),
-                      rotationDegrees: 0 as const,
+                      rotationDegrees: 0,
                     },
                     box: track.boundingBox,
                     landmarks: track.landmarks,
-                    embedding: track.embedding,
-                    embeddingBase64: track.embeddingBase64,
-                    cameraTag: findNodeHandle(cameraRef.current),
-                  };
+                    cameraTag: batchCameraTag,
+                  }, true);
+                  batchEmbeddings.push(fallback.embedding);
+                }
+              }
 
-                  const embResult = await embedderRef.current.embed(cropInput, true);
+              const normalMatches = batchEmbeddings.map((embedding) => {
+                const matchingStart = performance.now();
+                const match = matcherRef.current.findMatch(
+                  embedding,
+                  sessionGalleryRef.current,
+                  BIOMETRIC_CONFIG.COSINE_SIMILARITY_THRESHOLD,
+                  BIOMETRIC_CONFIG.TOP2_MARGIN_THRESHOLD,
+                  EDGEFACE_XS_MANIFEST
+                );
+                if (timings) timings.matchingMs = (timings.matchingMs || 0) + performance.now() - matchingStart;
+                return match;
+              });
 
-                  const match = matcherRef.current.findMatch(
-                    embResult.embedding,
-                    sessionGalleryRef.current,
-                    BIOMETRIC_CONFIG.COSINE_SIMILARITY_THRESHOLD,
-                    BIOMETRIC_CONFIG.TOP2_MARGIN_THRESHOLD,
-                    EDGEFACE_XS_MANIFEST
+              const mirroredRetryIndices = embeddingOrientationMode === 'auto'
+                ? normalMatches.flatMap((match, index) =>
+                    needsMirroredRetry(match, BIOMETRIC_CONFIG.COSINE_SIMILARITY_THRESHOLD) ? [index] : [])
+                : [];
+              const mirroredMatches = new Map<number, ReturnType<typeof matcherRef.current.findMatch>>();
+              if (mirroredRetryIndices.length > 0 && batchCameraTag != null) {
+                const alternateStart = performance.now();
+                try {
+                  const alternateEmbeddings = await embedderRef.current.embedCameraBatch(
+                    batchCameraTag,
+                    mirroredRetryIndices.map((index) => {
+                      const track = tracksForEmbedding[index];
+                      return {
+                        box: track.boundingBox,
+                        landmarks: track.landmarks,
+                        mirrorSourceHorizontally: !(mirrorCropByTrack.get(track.trackId) ?? baseMirrorCrop),
+                      };
+                    }),
                   );
+                  alternateEmbeddings.forEach((embedding, alternateIndex) => {
+                    const matchingStart = performance.now();
+                    const match = matcherRef.current.findMatch(
+                      embedding,
+                      sessionGalleryRef.current,
+                      BIOMETRIC_CONFIG.COSINE_SIMILARITY_THRESHOLD,
+                      BIOMETRIC_CONFIG.TOP2_MARGIN_THRESHOLD,
+                      EDGEFACE_XS_MANIFEST
+                    );
+                    if (timings) timings.matchingMs = (timings.matchingMs || 0) + performance.now() - matchingStart;
+                    mirroredMatches.set(mirroredRetryIndices[alternateIndex], match);
+                  });
+                } catch (alternateError) {
+                  console.warn('[MATCHER] Mirrored-orientation retry failed:', alternateError);
+                } finally {
+                  if (timings) timings.embeddingMs = (timings.embeddingMs || 0) + performance.now() - alternateStart;
+                }
+              }
+
+              for (const [trackIndex, track] of tracksForEmbedding.entries()) {
+                const quality = qualityByTrack.get(track.trackId)!;
+                try {
+                  const normalMatch = normalMatches[trackIndex];
+                  const alternateMatch = mirroredMatches.get(trackIndex);
+                  const match = alternateMatch
+                    ? chooseHigherOrientationScore(normalMatch, alternateMatch)
+                    : normalMatch;
+                  const primaryMirror = mirrorCropByTrack.get(track.trackId) ?? baseMirrorCrop;
+                  const alternateWon = Boolean(alternateMatch && match === alternateMatch);
+                  const winningMirror = alternateWon ? !primaryMirror : primaryMirror;
+                  const winningOrientation = winningMirror ? 'mirrored' : 'normal';
+
+                  winningOrientationByTrackRef.current.set(track.trackId, {
+                    cameraPosition,
+                    mirrorSourceHorizontally: winningMirror,
+                  });
+                  recordEmbeddingRetryResult(
+                    embeddingRetryStateRef.current,
+                    track.trackId,
+                    match.matchState === 'UNMATCHED',
+                  );
+                  if (match.matchState === 'MATCHED' && match.studentUserId) {
+                    matchedStudentByTrackRef.current.set(track.trackId, match.studentUserId);
+                    recordOrientationWin(
+                      orientationWinsByStudentRef.current,
+                      match.studentUserId,
+                      winningMirror,
+                    );
+                  }
 
                   // Calibration mode logging
                   if (isCalibrationMode) {
@@ -747,11 +902,20 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                       top2StudentId: match.top2StudentUserId ?? null,
                       margin: match.top2Margin ?? null,
                       matchState: match.matchState ?? 'UNKNOWN',
+                      orientationNormalWins: match.studentUserId
+                        ? orientationWinsByStudentRef.current.get(match.studentUserId)?.normalWins ?? 0
+                        : 0,
+                      orientationMirroredWins: match.studentUserId
+                        ? orientationWinsByStudentRef.current.get(match.studentUserId)?.mirroredWins ?? 0
+                        : 0,
                     };
                     calibrationLogsRef.current.push(entry);
                     setCalibrationLogsCount(calibrationLogsRef.current.length);
                   }
 
+                  console.log(
+                    `[MATCHER] camera=${cameraPosition} track=${track.trackId} orientation=${winningOrientation} top1Cosine=${match.similarityScore?.toFixed(4) ?? 'n/a'} state=${match.matchState ?? 'UNKNOWN'}`
+                  );
                   if (match && match.isConfident && match.matchState === 'MATCHED' && match.studentUserId) {
                     console.log(`[MATCHER] MATCHED student ${match.studentUserId} (${match.studentName}) score=${match.similarityScore}`);
                     frameCandidates.push({
@@ -762,6 +926,7 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                       consecutiveConfirmations: track.ageInFrames || 1,
                       isConfirmed: true,
                     });
+                    pendingOrientationUpdates.push({ studentId: match.studentUserId, mirrored: winningMirror });
                   } else if (match) {
                     console.log(`[MATCHER] Track ${track.trackId}: state=${match.matchState} score=${match.similarityScore?.toFixed(3)} reason=${match.diagnosticReason || 'none'}`);
                   }
@@ -774,7 +939,14 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
             accumulatorRef.current.processFrameCandidates(frameCandidates, confirmedTracks, captureStartWall);
             const metrics = accumulatorRef.current.getScannerMetrics();
             setScannerMotionState(metrics.state);
-            setAccumulatedCandidates(accumulatorRef.current.getAccumulatedCandidates());
+            const accumulatedCandidates = accumulatorRef.current.getAccumulatedCandidates();
+            const admittedStudents = new Set(accumulatedCandidates.map((candidate) => candidate.studentUserId));
+            for (const update of pendingOrientationUpdates) {
+              if (!admittedStudents.has(update.studentId)) continue;
+              recordMostRecentOrientation(mostRecentWinningOrientationByCameraRef.current, cameraPosition, update.mirrored);
+              winningOrientationByStudentRef.current.set(`${cameraPosition}:${update.studentId}`, update.mirrored);
+            }
+            setAccumulatedCandidates(accumulatedCandidates);
           } else {
             const mappedBoxes: DetectedFaceBox[] = detections.map((d, index) => {
               const b = d.boundingBox;
@@ -826,6 +998,12 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
               }
             }, 900);
           }
+
+          if (timings && captureStartWall - lastTimingUpdateMsRef.current >= 250) {
+            timings.jsRenderMs = performance.now() - captureStart;
+            setDetailedTimings({ ...timings });
+            lastTimingUpdateMsRef.current = captureStartWall;
+          }
         }
       }
     } catch (err: any) {
@@ -853,6 +1031,10 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
     isCameraActive,
     activeDetector,
     cameraPosition,
+    mirrorRearInputDebug,
+    setMirrorRearInputDebug,
+    embeddingOrientationMode,
+    setEmbeddingOrientationMode,
     yunetDetector,
     directDetector,
     viewfinderLayout,
@@ -881,6 +1063,8 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
       'top2_student_id',
       'margin',
       'match_state',
+      'orientation_normal_wins',
+      'orientation_mirrored_wins',
     ].join(',');
 
     const rows = logs.map((e) =>
@@ -897,6 +1081,8 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
         e.top2StudentId || '',
         e.margin !== null ? e.margin.toFixed(4) : '',
         e.matchState,
+        e.orientationNormalWins,
+        e.orientationMirroredWins,
       ].join(',')
     );
 
@@ -984,6 +1170,10 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
     device,
     format,
     cameraPosition,
+    mirrorRearInputDebug,
+    embeddingOrientationMode,
+    setEmbeddingOrientationMode,
+    setMirrorRearInputDebug,
     handleSwitchCamera,
     isCameraActive,
     isPaused,

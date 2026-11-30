@@ -27,6 +27,12 @@ export interface DetailedPerceptionTimings {
   queueDepth?: number;
   isStale?: boolean;
   frameAcquisitionMs?: number;      // Camera takeSnapshot (bitmap grab + jpeg encode + write to disk)
+  preprocessMs?: number;
+  yunetInferenceMs?: number;
+  postprocessMs?: number;
+  embeddingMs?: number;
+  matchingMs?: number;
+  jsRenderMs?: number;
   frameConversionMs: number;        // Reading snapshot file to Blob + building FormData
   networkRoundtripMs: number;       // HTTP request send to response JSON received
   networkTransportMs: number;       // networkRoundtripMs - serverTotalMs (transit over bridge)

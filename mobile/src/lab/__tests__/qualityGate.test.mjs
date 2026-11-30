@@ -74,6 +74,22 @@ describe('FaceQualityGate — Unit & Invariant Test Suite', () => {
     assert.equal(resNormal.metrics.aspectRatio, 0.75);
   });
 
+  it('uses pixel aspect ratio for portrait previews', () => {
+    const gate = new FaceQualityGate();
+    const result = gate.evaluate(
+      { x: 0.4, y: 0.3, width: 0.08, height: 0.07 },
+      undefined,
+      0.9,
+      undefined,
+      undefined,
+      360,
+      640
+    );
+    assert.equal(result.metrics.aspectRatioState, 'GOOD');
+    assert.ok(result.metrics.aspectRatio > 0.6 && result.metrics.aspectRatio < 0.7);
+    assert.notEqual(result.metrics.sizeState, 'POOR');
+  });
+
   it('[3] Sudden Geometry Change: Rejects abrupt scale jump between consecutive updates', () => {
     const gate = new FaceQualityGate();
     const prevBox = { x: 0.30, y: 0.30, width: 0.10, height: 0.14 };

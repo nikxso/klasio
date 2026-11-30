@@ -36,6 +36,7 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
     companion object {
         const val TAG = "DirectPerception"
         const val MODULE_NAME = "DirectPerception"
+        private const val BIOMETRIC_EMBEDDING_SIZE = 512
     }
 
     private var ortEnv: OrtEnvironment? = null
@@ -43,6 +44,11 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
     private var recognizerSession: OrtSession? = null
     private var currentModelName: String = "YuNet"
     private var currentRecognizerName: String = "EdgeFace-XS"
+    @Volatile private var batchEmbeddingVerified = false
+    @Volatile private var batchEmbeddingDisabled = false
+    @Volatile private var latestFrameBitmap: Bitmap? = null
+    @Volatile private var latestFrameCapturedAtMs: Long = 0
+    @Volatile private var latestFrameMirroredForEnrollment: Boolean = false
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     override fun getName(): String = MODULE_NAME
@@ -248,80 +254,16 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
     private fun alignAndEmbedFace(
         sourceBitmap: Bitmap,
         box: FloatArray,
-        kps: FloatArray?
-    ): Pair<FloatArray, String> {
+        kps: FloatArray?,
+        mirrorSourceHorizontally: Boolean = false
+    ): FloatArray {
         val targetDim = 112
-        val alignedBitmap = Bitmap.createBitmap(targetDim, targetDim, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(alignedBitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-        var alignedWithLandmarks = false
-        if (kps != null && kps.size >= 10) {
-            val dst = floatArrayOf(
-                38.2946f, 51.6963f, // right eye (image left)
-                73.5318f, 51.5014f, // left eye (image right)
-                56.0252f, 71.7366f, // nose tip
-                41.5493f, 92.3655f, // right mouth (image left)
-                70.7299f, 92.2041f  // left mouth (image right)
-            )
-
-            val mx = (kps[0] + kps[2] + kps[4] + kps[6] + kps[8]) / 5f
-            val my = (kps[1] + kps[3] + kps[5] + kps[7] + kps[9]) / 5f
-            val txm = (dst[0] + dst[2] + dst[4] + dst[6] + dst[8]) / 5f
-            val tym = (dst[1] + dst[3] + dst[5] + dst[7] + dst[9]) / 5f
-
-            var den = 0f
-            var numA = 0f
-            var numB = 0f
-            for (i in 0 until 5) {
-                val sx = kps[i * 2] - mx
-                val sy = kps[i * 2 + 1] - my
-                val dx = dst[i * 2] - txm
-                val dy = dst[i * 2 + 1] - tym
-                den += sx * sx + sy * sy
-                numA += sx * dx + sy * dy
-                numB += sx * dy - sy * dx
-            }
-
-            if (den > 1e-6f) {
-                val a = numA / den
-                val b = numB / den
-                val tx = txm - (a * mx - b * my)
-                val ty = tym - (b * mx + a * my)
-
-                val matrix = Matrix()
-                matrix.setValues(floatArrayOf(
-                    a, -b, tx,
-                    b,  a, ty,
-                    0f, 0f, 1f
-                ))
-                canvas.drawBitmap(sourceBitmap, matrix, paint)
-                alignedWithLandmarks = true
-            }
-        }
-
-        if (!alignedWithLandmarks) {
-            val padW = box[2] * 0.15f
-            val padH = box[3] * 0.15f
-            val cropX = max(0f, box[0] - padW).toInt()
-            val cropY = max(0f, box[1] - padH).toInt()
-            val cropW = min(sourceBitmap.width - cropX, (box[2] + 2 * padW).toInt())
-            val cropH = min(sourceBitmap.height - cropY, (box[3] + 2 * padH).toInt())
-            if (cropW > 0 && cropH > 0) {
-                val cropped = Bitmap.createBitmap(sourceBitmap, cropX, cropY, cropW, cropH)
-                val scaledCrop = Bitmap.createScaledBitmap(cropped, targetDim, targetDim, true)
-                canvas.drawBitmap(scaledCrop, 0f, 0f, paint)
-                if (cropped != scaledCrop) cropped.recycle()
-                scaledCrop.recycle()
-            }
-        }
-
+        val alignedBitmap = createAlignedFaceBitmap(sourceBitmap, box, kps, mirrorSourceHorizontally)
         val pixels = IntArray(targetDim * targetDim)
         alignedBitmap.getPixels(pixels, 0, targetDim, 0, 0, targetDim, targetDim)
         val floatBuffer = FloatBuffer.allocate(1 * 3 * targetDim * targetDim)
         val numPixels = targetDim * targetDim
 
-        // Preprocessing: RGB NCHW layout, (val - 127.5f) / 127.5f (Authoritative upstream ArcFace/EdgeFace contract)
         for (i in 0 until numPixels) {
             val r = (pixels[i] shr 16) and 0xFF
             floatBuffer.put((r - 127.5f) / 127.5f)
@@ -354,27 +296,255 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         outputs.close()
         alignedBitmap.recycle()
 
-        // L2 Unit Normalization
-        var sumSq = 0.0
-        for (v in rawVector) {
-            sumSq += (v * v).toDouble()
-        }
-        val norm = sqrt(sumSq).toFloat()
-        val normalized = FloatArray(dim)
-        if (norm > 1e-12f) {
-            for (i in 0 until dim) {
-                normalized[i] = rawVector[i] / norm
+        return normalizeEmbedding(rawVector)
+    }
+
+    private fun createAlignedFaceBitmap(
+        sourceBitmap: Bitmap,
+        box: FloatArray,
+        kps: FloatArray?,
+        mirrorSourceHorizontally: Boolean = false
+    ): Bitmap {
+        val targetDim = 112
+        val alignedBitmap = Bitmap.createBitmap(targetDim, targetDim, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(alignedBitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        var alignedWithLandmarks = false
+        if (kps != null && kps.size >= 10) {
+            val dst = floatArrayOf(
+                38.2946f, 51.6963f, // right eye (image left)
+                73.5318f, 51.5014f, // left eye (image right)
+                56.0252f, 71.7366f, // nose tip
+                41.5493f, 92.3655f, // right mouth (image left)
+                70.7299f, 92.2041f  // left mouth (image right)
+            )
+
+            val sourceKps = kps.copyOf()
+            if (mirrorSourceHorizontally) {
+                for (i in 0 until 5) sourceKps[i * 2] = sourceBitmap.width - sourceKps[i * 2]
+            }
+            val mx = (sourceKps[0] + sourceKps[2] + sourceKps[4] + sourceKps[6] + sourceKps[8]) / 5f
+            val my = (kps[1] + kps[3] + kps[5] + kps[7] + kps[9]) / 5f
+            val txm = (dst[0] + dst[2] + dst[4] + dst[6] + dst[8]) / 5f
+            val tym = (dst[1] + dst[3] + dst[5] + dst[7] + dst[9]) / 5f
+
+            var den = 0f
+            var numA = 0f
+            var numB = 0f
+            for (i in 0 until 5) {
+                val sx = sourceKps[i * 2] - mx
+                val sy = sourceKps[i * 2 + 1] - my
+                val dx = dst[i * 2] - txm
+                val dy = dst[i * 2 + 1] - tym
+                den += sx * sx + sy * sy
+                numA += sx * dx + sy * dy
+                numB += sx * dy - sy * dx
+            }
+
+            if (den > 1e-6f) {
+                val a = numA / den
+                val b = numB / den
+                val tx = txm - (a * mx - b * my)
+                val ty = tym - (b * mx + a * my)
+
+                val matrix = Matrix()
+                if (mirrorSourceHorizontally) {
+                    matrix.setValues(floatArrayOf(
+                        -a, -b, tx + a * sourceBitmap.width,
+                        -b,  a, ty + b * sourceBitmap.width,
+                        0f, 0f, 1f
+                    ))
+                } else {
+                    matrix.setValues(floatArrayOf(a, -b, tx, b, a, ty, 0f, 0f, 1f))
+                }
+                canvas.drawBitmap(sourceBitmap, matrix, paint)
+                alignedWithLandmarks = true
             }
         }
 
-        // Little-Endian RFC 4648 Base64
-        val byteBuf = ByteBuffer.allocate(dim * 4).order(ByteOrder.LITTLE_ENDIAN)
-        for (v in normalized) {
-            byteBuf.putFloat(v)
+        if (!alignedWithLandmarks) {
+            val padW = box[2] * 0.15f
+            val padH = box[3] * 0.15f
+            val cropX = max(0f, box[0] - padW).toInt()
+            val cropY = max(0f, box[1] - padH).toInt()
+            val cropW = min(sourceBitmap.width - cropX, (box[2] + 2 * padW).toInt())
+            val cropH = min(sourceBitmap.height - cropY, (box[3] + 2 * padH).toInt())
+            if (cropW > 0 && cropH > 0) {
+                val cropped = Bitmap.createBitmap(sourceBitmap, cropX, cropY, cropW, cropH)
+                val scaledCrop = Bitmap.createScaledBitmap(cropped, targetDim, targetDim, true)
+                if (mirrorSourceHorizontally) {
+                    val cropMatrix = Matrix().apply {
+                        setScale(-1f, 1f)
+                        postTranslate(targetDim.toFloat(), 0f)
+                    }
+                    canvas.drawBitmap(scaledCrop, cropMatrix, paint)
+                } else {
+                    canvas.drawBitmap(scaledCrop, 0f, 0f, paint)
+                }
+                if (cropped != scaledCrop) cropped.recycle()
+                scaledCrop.recycle()
+            }
         }
-        val base64 = Base64.encodeToString(byteBuf.array(), Base64.NO_WRAP)
 
-        return Pair(normalized, base64)
+        return alignedBitmap
+    }
+
+    private fun normalizeEmbedding(raw: FloatArray): FloatArray {
+        var sumSq = 0.0
+        for (v in raw) sumSq += (v * v).toDouble()
+        val norm = sqrt(sumSq).toFloat()
+        val normalized = FloatArray(raw.size)
+        if (norm > 1e-12f) for (i in raw.indices) normalized[i] = raw[i] / norm
+        return normalized
+    }
+
+    private fun runSingleAlignedBitmap(bitmap: Bitmap): FloatArray {
+        val size = 112
+        val pixels = IntArray(size * size)
+        bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
+        val input = FloatBuffer.allocate(3 * size * size)
+        val plane = size * size
+        for (i in 0 until plane) input.put((((pixels[i] shr 16) and 0xFF) - 127.5f) / 127.5f)
+        for (i in 0 until plane) input.put((((pixels[i] shr 8) and 0xFF) - 127.5f) / 127.5f)
+        for (i in 0 until plane) input.put(((pixels[i] and 0xFF) - 127.5f) / 127.5f)
+        input.rewind()
+        val tensor = OnnxTensor.createTensor(ortEnv, input, longArrayOf(1, 3, size.toLong(), size.toLong()))
+        val inputName = recognizerSession!!.inputNames.iterator().next()
+        val outputs = recognizerSession!!.run(mapOf(inputName to tensor))
+        val output = outputs.get(0) as OnnxTensor
+        val raw = FloatArray(output.floatBuffer.capacity())
+        output.floatBuffer.get(raw)
+        tensor.close()
+        outputs.close()
+        return normalizeEmbedding(raw)
+    }
+
+    private fun runAlignedBitmapBatch(bitmaps: List<Bitmap>): List<FloatArray> {
+        val size = 112
+        val plane = size * size
+        val batch = bitmaps.size
+        val input = ByteBuffer.allocateDirect(batch * 3 * plane * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (bitmap in bitmaps) {
+            val pixels = IntArray(plane)
+            bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
+            for (i in 0 until plane) input.put((((pixels[i] shr 16) and 0xFF) - 127.5f) / 127.5f)
+            for (i in 0 until plane) input.put((((pixels[i] shr 8) and 0xFF) - 127.5f) / 127.5f)
+            for (i in 0 until plane) input.put(((pixels[i] and 0xFF) - 127.5f) / 127.5f)
+        }
+        input.rewind()
+        val tensor = OnnxTensor.createTensor(
+            ortEnv, input, longArrayOf(batch.toLong(), 3, size.toLong(), size.toLong())
+        )
+        val inputName = recognizerSession!!.inputNames.iterator().next()
+        val outputs = recognizerSession!!.run(mapOf(inputName to tensor))
+        val output = outputs.get(0) as OnnxTensor
+        val outputBuffer = output.floatBuffer
+        val expectedSize = batch * BIOMETRIC_EMBEDDING_SIZE
+        if (outputBuffer.capacity() != expectedSize) {
+            tensor.close()
+            outputs.close()
+            throw IllegalStateException("EdgeFace batch output has ${outputBuffer.capacity()} values, expected $expectedSize")
+        }
+        val raw = FloatArray(expectedSize)
+        outputBuffer.get(raw)
+        tensor.close()
+        outputs.close()
+        return (0 until batch).map { index ->
+            normalizeEmbedding(raw.copyOfRange(index * BIOMETRIC_EMBEDDING_SIZE, (index + 1) * BIOMETRIC_EMBEDDING_SIZE))
+        }
+    }
+
+    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size) return -1f
+        var dot = 0.0
+        for (i in a.indices) dot += (a[i] * b[i]).toDouble()
+        return dot.toFloat()
+    }
+
+    @ReactMethod
+    fun embedFaces(viewTag: Int, faces: ReadableArray, promise: Promise) {
+        scope.launch {
+            val alignedBitmaps = mutableListOf<Bitmap>()
+            try {
+                ensureRecognizerInitialized("EdgeFace-XS")
+                val source = latestFrameBitmap?.takeIf { !it.isRecycled }
+                    ?: grabBitmapFromCamera(viewTag).first.also {
+                        latestFrameBitmap = it
+                        latestFrameCapturedAtMs = System.currentTimeMillis()
+                        latestFrameMirroredForEnrollment = false
+                    }
+                val count = min(4, faces.size())
+                for (index in 0 until count) {
+                    val face = faces.getMap(index) ?: continue
+                    val boxMap = face.getMap("box") ?: continue
+                    val x = boxMap.getDouble("x").toFloat()
+                    val y = boxMap.getDouble("y").toFloat()
+                    val width = boxMap.getDouble("width").toFloat()
+                    val height = boxMap.getDouble("height").toFloat()
+                    val box = floatArrayOf(x * source.width, y * source.height, width * source.width, height * source.height)
+                    val landmarks = face.getMap("landmarks")
+                    val points = if (landmarks != null) {
+                        val names = arrayOf("rightEye", "leftEye", "noseTip", "rightMouth", "leftMouth")
+                        if (names.all { landmarks.hasKey(it) }) {
+                            FloatArray(10).also { values ->
+                                names.forEachIndexed { pointIndex, name ->
+                                    val point = landmarks.getMap(name)!!
+                                    values[pointIndex * 2] = point.getDouble("x").toFloat() * source.width
+                                    values[pointIndex * 2 + 1] = point.getDouble("y").toFloat() * source.height
+                                }
+                            }
+                        } else null
+                    } else null
+                    val mirrorCrop = if (face.hasKey("mirrorSourceHorizontally")) {
+                        face.getBoolean("mirrorSourceHorizontally")
+                    } else latestFrameMirroredForEnrollment
+                    alignedBitmaps.add(createAlignedFaceBitmap(source, box, points, mirrorCrop))
+                }
+                if (alignedBitmaps.isEmpty()) {
+                    promise.resolve(Arguments.createArray())
+                    return@launch
+                }
+
+                var embeddings = if (batchEmbeddingDisabled) {
+                    alignedBitmaps.map { runSingleAlignedBitmap(it) }
+                } else {
+                    try {
+                        runAlignedBitmapBatch(alignedBitmaps).also { batchOutput ->
+                            if (!batchEmbeddingVerified) {
+                                val singleOutput = runSingleAlignedBitmap(alignedBitmaps.first())
+                                val similarity = cosineSimilarity(batchOutput.first(), singleOutput)
+                                Log.i(TAG, "Batch-vs-single EdgeFace cosine=$similarity")
+                                if (similarity < 0.999f) {
+                                    batchEmbeddingDisabled = true
+                                    Log.w(TAG, "Disabling EdgeFace batching: cosine $similarity is below 0.999")
+                                    throw IllegalStateException("Batch output cosine $similarity < 0.999")
+                                }
+                                batchEmbeddingVerified = true
+                            }
+                        }
+                    } catch (batchError: Exception) {
+                        batchEmbeddingDisabled = true
+                        Log.w(TAG, "EdgeFace batch failed; falling back to single-face inference: ${batchError.message}")
+                        alignedBitmaps.map { runSingleAlignedBitmap(it) }
+                    }
+                }
+
+                val results = Arguments.createArray()
+                for (embedding in embeddings) {
+                    val vector = Arguments.createArray()
+                    for (value in embedding) vector.pushDouble(value.toDouble())
+                    results.pushMap(Arguments.createMap().apply { putArray("embedding", vector) })
+                }
+                promise.resolve(results)
+            } catch (error: Exception) {
+                Log.e(TAG, "embedFaces failed", error)
+                promise.reject("BATCH_EMBEDDING_FAILED", error.message, error)
+            } finally {
+                alignedBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            }
+        }
     }
 
     @ReactMethod
@@ -383,20 +553,21 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         scope.launch {
             try {
                 ensureRecognizerInitialized("EdgeFace-XS")
-                val (rawBitmap, _) = grabBitmapFromCamera(viewTag)
+                val cachedBitmap = latestFrameBitmap?.takeIf { !it.isRecycled }
+                val rawBitmap = cachedBitmap ?: grabBitmapFromCamera(viewTag).first.also {
+                    latestFrameBitmap = it
+                    latestFrameCapturedAtMs = System.currentTimeMillis()
+                }
                 val origW = rawBitmap.width
                 val origH = rawBitmap.height
-                val scaled = if (origW == targetDim && origH == targetDim) {
-                    rawBitmap
-                } else {
-                    Bitmap.createScaledBitmap(rawBitmap, targetDim, targetDim, true)
-                }
-
                 val normX = boxMap.getDouble("x").toFloat()
                 val normY = boxMap.getDouble("y").toFloat()
                 val normW = boxMap.getDouble("width").toFloat()
                 val normH = boxMap.getDouble("height").toFloat()
-                val box = floatArrayOf(normX * targetDim, normY * targetDim, normW * targetDim, normH * targetDim)
+                val box = floatArrayOf(
+                    normX * origW, normY * origH,
+                    normW * origW, normH * origH
+                )
 
                 val kps = if (landmarksMap != null &&
                     landmarksMap.hasKey("rightEye") &&
@@ -411,16 +582,15 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                     val rMouth = landmarksMap.getMap("rightMouth")!!
                     val lMouth = landmarksMap.getMap("leftMouth")!!
                     floatArrayOf(
-                        rEye.getDouble("x").toFloat() * targetDim, rEye.getDouble("y").toFloat() * targetDim,
-                        lEye.getDouble("x").toFloat() * targetDim, lEye.getDouble("y").toFloat() * targetDim,
-                        nose.getDouble("x").toFloat() * targetDim, nose.getDouble("y").toFloat() * targetDim,
-                        rMouth.getDouble("x").toFloat() * targetDim, rMouth.getDouble("y").toFloat() * targetDim,
-                        lMouth.getDouble("x").toFloat() * targetDim, lMouth.getDouble("y").toFloat() * targetDim
+                        rEye.getDouble("x").toFloat() * origW, rEye.getDouble("y").toFloat() * origH,
+                        lEye.getDouble("x").toFloat() * origW, lEye.getDouble("y").toFloat() * origH,
+                        nose.getDouble("x").toFloat() * origW, nose.getDouble("y").toFloat() * origH,
+                        rMouth.getDouble("x").toFloat() * origW, rMouth.getDouble("y").toFloat() * origH,
+                        lMouth.getDouble("x").toFloat() * origW, lMouth.getDouble("y").toFloat() * origH
                     )
                 } else null
 
-                val (emb, b64) = alignAndEmbedFace(scaled, box, kps)
-                if (scaled != rawBitmap) scaled.recycle()
+                val emb = alignAndEmbedFace(rawBitmap, box, kps, latestFrameMirroredForEnrollment)
 
                 val embArr = Arguments.createArray()
                 for (v in emb) embArr.pushDouble(v.toDouble())
@@ -428,7 +598,6 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                 val res = Arguments.createMap().apply {
                     putBoolean("success", true)
                     putArray("embedding", embArr)
-                    putString("embeddingBase64", b64)
                     putInt("dimension", emb.size)
                     putString("model", currentRecognizerName)
                 }
@@ -445,7 +614,10 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         val totalStart = System.nanoTime()
         val captureTimestampMs = System.currentTimeMillis()
         val confThresh = (options?.getDouble("confidenceThreshold") ?: 0.35).toFloat()
-        val computeEmbeddings = if (options?.hasKey("computeEmbeddings") == true) options.getBoolean("computeEmbeddings") else true
+        val computeEmbeddings = if (options?.hasKey("computeEmbeddings") == true) options.getBoolean("computeEmbeddings") else false
+        val mirrorInputHorizontally = options?.let {
+            it.hasKey("mirrorInputHorizontally") && it.getBoolean("mirrorInputHorizontally")
+        } ?: false
         val targetDim = 640
 
         scope.launch {
@@ -460,38 +632,46 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                 }
 
                 // Stage 1: IN-MEMORY FRAME ACQUISITION (ZERO DISK, ZERO JPEG)
-                val (rawBitmap, grabMs) = grabBitmapFromCamera(viewTag)
+                val (capturedBitmap, grabMs) = grabBitmapFromCamera(viewTag)
+                val rawBitmap = capturedBitmap
+                latestFrameBitmap = rawBitmap
+                latestFrameCapturedAtMs = captureTimestampMs
+                latestFrameMirroredForEnrollment = mirrorInputHorizontally
 
                 // Stage 2: IN-MEMORY PREPROCESSING
                 val preStart = System.nanoTime()
                 val origW = rawBitmap.width
                 val origH = rawBitmap.height
 
-                val scaled = if (origW == targetDim && origH == targetDim) {
-                    rawBitmap
-                } else {
-                    Bitmap.createScaledBitmap(rawBitmap, targetDim, targetDim, true)
+                // Letterbox instead of stretching the entire preview into a square.
+                val fitScale = min(targetDim.toFloat() / origW, targetDim.toFloat() / origH)
+                val fittedW = (origW * fitScale).toInt().coerceAtLeast(1)
+                val fittedH = (origH * fitScale).toInt().coerceAtLeast(1)
+                val fitted = Bitmap.createScaledBitmap(rawBitmap, fittedW, fittedH, true)
+                val scaled = Bitmap.createBitmap(targetDim, targetDim, Bitmap.Config.ARGB_8888)
+                val fitCanvas = Canvas(scaled)
+                fitCanvas.drawColor(android.graphics.Color.BLACK)
+                val padX = (targetDim - fittedW) / 2f
+                val padY = (targetDim - fittedH) / 2f
+                if (mirrorInputHorizontally) {
+                    fitCanvas.save()
+                    fitCanvas.scale(-1f, 1f, targetDim / 2f, targetDim / 2f)
                 }
+                fitCanvas.drawBitmap(fitted, padX, padY, Paint(Paint.FILTER_BITMAP_FLAG))
+                if (mirrorInputHorizontally) fitCanvas.restore()
+                if (fitted !== rawBitmap) fitted.recycle()
 
                 val pixels = IntArray(targetDim * targetDim)
                 scaled.getPixels(pixels, 0, targetDim, 0, 0, targetDim, targetDim)
 
-                val floatBuffer = FloatBuffer.allocate(1 * 3 * targetDim * targetDim)
+                val floatBuffer = ByteBuffer.allocateDirect(1 * 3 * targetDim * targetDim * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
                 val numPixels = targetDim * targetDim
 
                 // CHW layout with BGR channels (standard YuNet format, values 0.0 to 255.0)
-                for (c in 0 until 3) {
-                    for (i in 0 until numPixels) {
-                        val p = pixels[i]
-                        val v = when (c) {
-                            0 -> (p and 0xFF).toFloat()         // Blue
-                            1 -> ((p shr 8) and 0xFF).toFloat()  // Green
-                            2 -> ((p shr 16) and 0xFF).toFloat() // Red
-                            else -> 0f
-                        }
-                        floatBuffer.put(v)
-                    }
-                }
+                for (i in 0 until numPixels) floatBuffer.put((pixels[i] and 0xFF).toFloat())
+                for (i in 0 until numPixels) floatBuffer.put(((pixels[i] shr 8) and 0xFF).toFloat())
+                for (i in 0 until numPixels) floatBuffer.put(((pixels[i] shr 16) and 0xFF).toFloat())
                 floatBuffer.rewind()
 
                 val tensor = OnnxTensor.createTensor(
@@ -569,10 +749,17 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                     val score = rawScores[kIdx]
                     val kps = rawKps[kIdx]
 
-                    val normX = max(0f, min(1f, box[0] / targetDim))
-                    val normY = max(0f, min(1f, box[1] / targetDim))
-                    val normW = max(0f, min(1f - normX, box[2] / targetDim))
-                    val normH = max(0f, min(1f - normY, box[3] / targetDim))
+                    // Expose geometry in original preview coordinates. Keep model-space
+                    // coordinates below for embedding alignment against the letterboxed bitmap.
+                    val sourceNormX = max(0f, min(1f, (box[0] - padX) / fittedW))
+                    val normY = max(0f, min(1f, (box[1] - padY) / fittedH))
+                    val normW = max(0f, min(1f - sourceNormX, box[2] / fittedW))
+                    val normH = max(0f, min(1f - normY, box[3] / fittedH))
+                    val normX = if (mirrorInputHorizontally) 1f - sourceNormX - normW else sourceNormX
+                    fun mapSourceX(modelX: Float): Float {
+                        val sourceX = max(0f, min(1f, (modelX - padX) / fittedW))
+                        return if (mirrorInputHorizontally) 1f - sourceX else sourceX
+                    }
 
                     val faceMap = Arguments.createMap().apply {
                         putString("id", "inmem_face_${fIdx + 1}")
@@ -588,24 +775,24 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
 
                         val lmMap = Arguments.createMap().apply {
                             putMap("rightEye", Arguments.createMap().apply {
-                                putDouble("x", (kps[0] / targetDim).toDouble())
-                                putDouble("y", (kps[1] / targetDim).toDouble())
+                                putDouble("x", mapSourceX(kps[0]).toDouble())
+                                putDouble("y", max(0f, min(1f, (kps[1] - padY) / fittedH)).toDouble())
                             })
                             putMap("leftEye", Arguments.createMap().apply {
-                                putDouble("x", (kps[2] / targetDim).toDouble())
-                                putDouble("y", (kps[3] / targetDim).toDouble())
+                                putDouble("x", mapSourceX(kps[2]).toDouble())
+                                putDouble("y", max(0f, min(1f, (kps[3] - padY) / fittedH)).toDouble())
                             })
                             putMap("noseTip", Arguments.createMap().apply {
-                                putDouble("x", (kps[4] / targetDim).toDouble())
-                                putDouble("y", (kps[5] / targetDim).toDouble())
+                                putDouble("x", mapSourceX(kps[4]).toDouble())
+                                putDouble("y", max(0f, min(1f, (kps[5] - padY) / fittedH)).toDouble())
                             })
                             putMap("rightMouth", Arguments.createMap().apply {
-                                putDouble("x", (kps[6] / targetDim).toDouble())
-                                putDouble("y", (kps[7] / targetDim).toDouble())
+                                putDouble("x", mapSourceX(kps[6]).toDouble())
+                                putDouble("y", max(0f, min(1f, (kps[7] - padY) / fittedH)).toDouble())
                             })
                             putMap("leftMouth", Arguments.createMap().apply {
-                                putDouble("x", (kps[8] / targetDim).toDouble())
-                                putDouble("y", (kps[9] / targetDim).toDouble())
+                                putDouble("x", mapSourceX(kps[8]).toDouble())
+                                putDouble("y", max(0f, min(1f, (kps[9] - padY) / fittedH)).toDouble())
                             })
                         }
                         putMap("landmarks", lmMap)
@@ -613,13 +800,12 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                         // Stage 4B: GENUINE ONNX NEURAL EMBEDDING (512-D L2 Normalized)
                         if (computeEmbeddings && recognizerSession != null) {
                             try {
-                                val (emb, b64) = alignAndEmbedFace(scaled, box, kps)
+                                val emb = alignAndEmbedFace(scaled, box, kps)
                                 val embArr = Arguments.createArray()
                                 for (v in emb) {
                                     embArr.pushDouble(v.toDouble())
                                 }
                                 putArray("embedding", embArr)
-                                putString("embeddingBase64", b64)
                             } catch (embErr: Exception) {
                                 Log.w(TAG, "Embedding extraction failed for face $fIdx: ${embErr.message}")
                             }

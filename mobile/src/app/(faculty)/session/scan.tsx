@@ -63,6 +63,10 @@ export default function FacultyScanningScreen() {
     device,
     format,
     cameraPosition,
+    mirrorRearInputDebug,
+    setMirrorRearInputDebug,
+    embeddingOrientationMode,
+    setEmbeddingOrientationMode,
     handleSwitchCamera,
     isCameraActive,
     isPaused,
@@ -340,6 +344,58 @@ export default function FacultyScanningScreen() {
                 <Text style={styles.calibrationSubtitle}>
                   Logs top-1, top-2 score, quality and track id per detected face for threshold calibration.
                 </Text>
+
+                <View style={[styles.calibrationHeaderRow, { marginTop: 12 }]}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={styles.calibrationTitle}>Mirror rear input (A/B)</Text>
+                    <Text style={styles.calibrationSubtitle}>
+                      Off by default: assisted enrollment can use either camera.
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[
+                      styles.calibrationTogglePill,
+                      mirrorRearInputDebug && styles.calibrationTogglePillActive,
+                    ]}
+                    onPress={() => setMirrorRearInputDebug(!mirrorRearInputDebug)}
+                  >
+                    <Text
+                      style={[
+                        styles.calibrationToggleText,
+                        mirrorRearInputDebug && styles.calibrationToggleTextActive,
+                      ]}
+                    >
+                      {mirrorRearInputDebug ? 'ON' : 'OFF'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={[styles.calibrationHeaderRow, { marginTop: 12 }]}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={styles.calibrationTitle}>Embedding orientation</Text>
+                    <Text style={styles.calibrationSubtitle}>
+                      Auto retries a mirrored crop only when the normal top-1 score is below threshold.
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[
+                      styles.calibrationTogglePill,
+                      embeddingOrientationMode === 'auto' && styles.calibrationTogglePillActive,
+                    ]}
+                    onPress={() => setEmbeddingOrientationMode(
+                      embeddingOrientationMode === 'auto' ? 'normal' : 'auto'
+                    )}
+                  >
+                    <Text
+                      style={[
+                        styles.calibrationToggleText,
+                        embeddingOrientationMode === 'auto' && styles.calibrationToggleTextActive,
+                      ]}
+                    >
+                      {embeddingOrientationMode.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
 
                 <View style={styles.calibrationStatsRow}>
                   <Text style={styles.calibrationStatText}>
