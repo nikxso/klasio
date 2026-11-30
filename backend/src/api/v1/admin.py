@@ -645,12 +645,11 @@ async def create_teaching_assignment(
     from src.models.access_control import InstitutionMembership, MembershipStatus
     mem_stmt = select(InstitutionMembership).where(InstitutionMembership.user_id == payload.faculty_user_id)
     mems = (await db.execute(mem_stmt)).scalars().all()
-    if mems:
-        has_active = any(m.institution_id == section.institution_id and m.status == MembershipStatus.ACTIVE for m in mems)
-        if not has_active:
-            raise OutOfScopeError(
-                f"Faculty {payload.faculty_user_id} does not have an active membership in institution {section.institution_id}"
-            )
+    has_active = any(m.institution_id == section.institution_id and m.status == MembershipStatus.ACTIVE for m in mems)
+    if not has_active:
+        raise OutOfScopeError(
+            f"Faculty {payload.faculty_user_id} does not have an active membership in institution {section.institution_id}"
+        )
 
     assignment = TeachingAssignment(
         faculty_user_id=payload.faculty_user_id,

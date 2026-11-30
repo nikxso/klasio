@@ -321,10 +321,10 @@ async def test_workflow_a_new_academic_session(db_session: AsyncSession):
     # 6. Periods & Timetable entries
     tt_service = TimetableService(db_session)
     p1 = await tt_service.create_period(
-        AcademicPeriodCreate(period_number=4, name="Period 4", start_time=time(9, 0), end_time=time(10, 0))
+        AcademicPeriodCreate(period_number=40, name="Period 40", start_time=time(9, 0), end_time=time(10, 0))
     )
     p2 = await tt_service.create_period(
-        AcademicPeriodCreate(period_number=5, name="Period 5", start_time=time(10, 0), end_time=time(11, 0))
+        AcademicPeriodCreate(period_number=41, name="Period 41", start_time=time(10, 0), end_time=time(11, 0))
     )
 
     # Schedule Section A DBMS Mon P1 and OS Mon P2

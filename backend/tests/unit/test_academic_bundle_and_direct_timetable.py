@@ -85,8 +85,8 @@ async def test_academic_bundle_and_direct_timetable(async_client: AsyncClient, d
     )
     period = AcademicPeriod(
         institution_id=DEFAULT_INSTITUTION_ID,
-        period_number=1,
-        name="Period 1 Bundle",
+        period_number=51,
+        name="Period 51 Bundle",
         start_time=time(9, 0),
         end_time=time(10, 0),
         is_break=False,
