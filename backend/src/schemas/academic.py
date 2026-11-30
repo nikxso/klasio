@@ -1,8 +1,9 @@
 from datetime import date, datetime, time
 import uuid
-from typing import Optional
+from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from src.models.academic import TermStatus
+from src.schemas.assignment import TeachingAssignmentResponse
 
 
 class CampusCreate(BaseModel):
@@ -169,10 +170,12 @@ class AcademicPeriodResponse(AcademicPeriodCreate):
 
 
 class TimetableEntryCreate(BaseModel):
-    teaching_assignment_id: uuid.UUID
+    teaching_assignment_id: Optional[uuid.UUID] = None
     academic_period_id: uuid.UUID
     academic_term_id: Optional[uuid.UUID] = None
     class_section_id: Optional[uuid.UUID] = None
+    subject_id: Optional[uuid.UUID] = None
+    faculty_user_id: Optional[uuid.UUID] = None
     day_of_week: int = Field(..., ge=1, le=7, description="1=Monday ... 7=Sunday")
     room_number: str = Field(default="TBD", max_length=64)
     is_active: bool = True
@@ -200,3 +203,37 @@ class TimetableEntryResponse(TimetableEntryCreate):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class DepartmentOverviewItem(BaseModel):
+    id: uuid.UUID
+    code: str
+    name: str
+    sections_count: int
+    subjects_count: int
+
+
+class FacultyUserSummary(BaseModel):
+    id: uuid.UUID
+    name: str
+    email: str
+    role: str
+    identifier: str
+    subtitle: Optional[str] = None
+    tag: Optional[str] = None
+    roles: List[str] = []
+    membership_id: Optional[uuid.UUID] = None
+
+
+class AcademicBundleResponse(BaseModel):
+    campuses: List[CampusResponse]
+    departments: List[DepartmentOverviewItem]
+    raw_departments: List[DepartmentResponse]
+    programs: List[ProgramResponse]
+    terms: List[AcademicTermResponse]
+    subjects: List[SubjectResponse]
+    sections: List[ClassSectionResponse]
+    faculty: List[FacultyUserSummary]
+    periods: List[AcademicPeriodResponse]
+    assignments: List[TeachingAssignmentResponse]
+    timetable: List[TimetableEntryResponse]

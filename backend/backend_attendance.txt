@@ -1,0 +1,1475 @@
+
+===== src/services/biometric_service.py =====
+import base64
+from datetime import date, datetime, timezone
+import hashlib
+import logging
+import math
+import struct
+from typing import Dict, List, Optional, Tuple
+import uuid
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from src.core.exceptions import (
+    BiometricValidationError,
+    ConflictError,
+    EntityNotFoundError,
+    OutOfScopeError,
+)
+from src.models.academic import AcademicTerm, ClassSection
+from src.models.access_control import InstitutionMembership, MembershipStatus
+from src.models.assignment import DelegationStatus, SubstituteDelegation, TeachingAssignment
+from src.models.enrollment import (
+    EnrollmentStatus,
+    FaceRegistrationStatus,
+    StudentEnrollment,
+    StudentFaceProfile,
+)
+from src.models.user import AccountStatus, User, UserRole
+from src.schemas.biometrics import (
+    AssignmentGalleryResponse,
+    FaceEnrollmentRequest,
+    FaceEnrollmentResponse,
+    FaceRevocationRequest,
+    FaceRevocationResponse,
+    GalleryStudentTemplate,
+)
+
+logger = logging.getLogger("biometrics.service")
+
+# Supported models and their canonical embedding dimensions
+SUPPORTED_MODELS = {
+    "EdgeFace-XS-v1": 512,
+    "MobileFaceNet-v1": 192,
+}
+
+# In-memory tracking of recent gallery retrievals for rate limiting and anomaly detection: (operator_id, assignment_id) -> timestamps
+_recent_gallery_retrievals: Dict[Tuple[uuid.UUID, uuid.UUID], List[float]] = {}
+# Provisional thresholds (configurable, subject to post-evaluation calibration)
+DEFAULT_MINIMUM_SAMPLES = 3
+DEFAULT_MINIMUM_QUALITY_SCORE = 0.70
+DEFAULT_L2_NORM_TOLERANCE = 1e-3
+
+
+class BiometricService:
+    def __init__(
+        self,
+        db: AsyncSession,
+        min_samples: int = DEFAULT_MINIMUM_SAMPLES,
+        min_quality_score: float = DEFAULT_MINIMUM_QUALITY_SCORE,
+        l2_tolerance: float = DEFAULT_L2_NORM_TOLERANCE,
+    ):
+        self.db = db
+        self.min_samples = min_samples
+        self.min_quality_score = min_quality_score
+        self.l2_tolerance = l2_tolerance
+
+    async def _verify_operator_enrollment_scope(
+        self,
+        operator: User,
+        student_user_id: uuid.UUID,
+    ) -> None:
+        """
+        Verify that the operator has authorization to enroll the student's face profile.
+        - Admin has full authority.
+        - Student has authority ONLY for their own face profile (operator.id == student_user_id).
+        - Faculty must be assigned or actively delegated to at least one active section where the student is enrolled.
+        """
+        if operator.role == UserRole.ADMIN:
+            return
+
+        if operator.role == UserRole.STUDENT:
+            if operator.id == student_user_id:
+                return
+            raise OutOfScopeError(
+                f"Student {operator.id} is not authorized to enroll face profile for student {student_user_id}"
+            )
+
+        if operator.role != UserRole.FACULTY:
+            raise OutOfScopeError(
+                f"User with role {operator.role} is not authorized to perform biometric enrollment"
+            )
+
+        # Find sections student is enrolled in
+        enr_stmt = select(StudentEnrollment.class_section_id).where(
+            and_(
+                StudentEnrollment.student_user_id == student_user_id,
+                StudentEnrollment.enrollment_status == EnrollmentStatus.ACTIVE,
+            )
+        )
+        enr_res = await self.db.execute(enr_stmt)
+        student_section_ids = set(enr_res.scalars().all())
+
+        if not student_section_ids:
+            raise OutOfScopeError(
+                f"Student {student_user_id} has no active section enrollments"
+            )
+
+        # Check direct assignments for faculty
+        direct_stmt = select(TeachingAssignment.class_section_id).where(
+            and_(
+                TeachingAssignment.faculty_user_id == operator.id,
+                TeachingAssignment.is_active == True,
+                TeachingAssignment.class_section_id.in_(student_section_ids),
+            )
+        )
+        direct_res = await self.db.execute(direct_stmt)
+        if direct_res.scalars().first():
+            return
+
+        # Check active substitute delegations
+        today = date.today()
+        deleg_stmt = (
+            select(TeachingAssignment.class_section_id)
+            .join(SubstituteDelegation, SubstituteDelegation.teaching_assignment_id == TeachingAssignment.id)
+            .where(
+                and_(
+                    SubstituteDelegation.substitute_faculty_user_id == operator.id,
+                    SubstituteDelegation.status == DelegationStatus.ACTIVE,
+                    SubstituteDelegation.start_date <= today,
+                    SubstituteDelegation.end_date >= today,
+                    TeachingAssignment.is_active == True,
+                    TeachingAssignment.class_section_id.in_(student_section_ids),
+                )
+            )
+        )
+        deleg_res = await self.db.execute(deleg_stmt)
+        if deleg_res.scalars().first():
+            return
+
+        raise OutOfScopeError(
+            f"Faculty {operator.id} is not authorized to enroll student {student_user_id} "
+            f"(no active teaching assignment or delegation for student's sections)"
+        )
+
+    def validate_biometric_payload(
+        self,
+        payload: FaceEnrollmentRequest,
+    ) -> bytes:
+        """
+        Perform strict mathematical and structural validation on the biometric template(s).
+        - Supported model and version
+        - Dimension matching model manifest
+        - Sample count >= 3 (or number of validated templates)
+        - Quality score >= 0.70
+        - Base64 payload decoding & byte length matching dimension * 4
+        - Finite float values (no NaN or Inf)
+        - Unit L2 normalization (||v|| == 1.0 within tolerance)
+        - Multi-sample pairwise consistency gate (>= 0.60)
+        """
+        # 1. Model version check
+        if payload.active_model_version not in SUPPORTED_MODELS:
+            raise BiometricValidationError(
+                f"Unsupported model version '{payload.active_model_version}'. "
+                f"Supported versions: {list(SUPPORTED_MODELS.keys())}"
+            )
+
+        expected_dim = SUPPORTED_MODELS[payload.active_model_version]
+        if payload.embedding_dimension != expected_dim:
+            raise BiometricValidationError(
+                f"Model '{payload.active_model_version}' requires dimension {expected_dim}, "
+                f"got {payload.embedding_dimension}"
+            )
+
+        # 2. Quality & samples check
+        if payload.sample_count < self.min_samples:
+            raise BiometricValidationError(
+                f"Sample count must be at least {self.min_samples}, got {payload.sample_count}"
+            )
+
+        if payload.quality_score < self.min_quality_score:
+            raise BiometricValidationError(
+                f"Quality score {payload.quality_score:.2f} is below minimum threshold {self.min_quality_score:.2f}"
+            )
+
+        # 3. Base64 payload decoding (support multi-template or single template)
+        b64_list: List[str] = []
+        if payload.embeddings_base64 and len(payload.embeddings_base64) > 0:
+            b64_list = payload.embeddings_base64
+        elif payload.embedding_base64:
+            b64_list = [payload.embedding_base64]
+        else:
+            raise BiometricValidationError("Either embeddings_base64 or embedding_base64 must be provided")
+
+        expected_byte_length = expected_dim * 4
+        validated_bytes: List[bytes] = []
+        validated_vectors: List[Tuple[float, ...]] = []
+
+        for b64_payload in b64_list:
+            try:
+                raw_bytes = base64.b64decode(b64_payload)
+            except Exception as e:
+                raise BiometricValidationError(f"Invalid base64 embedding payload: {str(e)}")
+
+            if len(raw_bytes) != expected_byte_length:
+                raise BiometricValidationError(
+                    f"Decoded embedding byte length ({len(raw_bytes)}) does not match "
+                    f"expected {expected_byte_length} bytes for dimension {expected_dim}"
+                )
+
+            # 4. Numerical unpacking and validation
+            try:
+                floats = struct.unpack(f"{expected_dim}f", raw_bytes)
+            except Exception as e:
+                raise BiometricValidationError(f"Failed to unpack float32 vector: {str(e)}")
+
+            for val in floats:
+                if math.isnan(val) or math.isinf(val):
+                    raise BiometricValidationError("Embedding contains non-finite (NaN or Inf) values")
+
+            # 5. Unit L2 norm validation
+            norm = math.sqrt(sum(v * v for v in floats))
+            if abs(norm - 1.0) > self.l2_tolerance:
+                raise BiometricValidationError(
+                    f"Embedding vector must be L2-normalized: calculated norm {norm:.6f} "
+                    f"deviates from 1.0 beyond tolerance {self.l2_tolerance}"
+                )
+
+            validated_bytes.append(raw_bytes)
+            validated_vectors.append(floats)
+
+        # 6. Pairwise consistency validation across multi-sample observations
+        if len(validated_vectors) > 1:
+            for i in range(len(validated_vectors)):
+                for j in range(i + 1, len(validated_vectors)):
+                    cos_sim = sum(validated_vectors[i][k] * validated_vectors[j][k] for k in range(expected_dim))
+                    if cos_sim < 0.60:
+                        raise BiometricValidationError(
+                            f"Pairwise consistency between sample {i} and sample {j} is {cos_sim:.2f}, "
+                            f"below consistency gate threshold 0.60"
+                        )
+
+        return b"".join(validated_bytes)
+
+    async def enroll_student_face(
+        self,
+        operator: User,
+        payload: FaceEnrollmentRequest,
+    ) -> FaceEnrollmentResponse:
+        """
+        Idempotent biometric enrollment / re-enrollment workflow.
+        Validates operator scope, student existence and active status, template mathematics,
+        and saves template to database.
+        """
+        # 1. Verify student exists and is active
+        student_stmt = select(User).where(User.id == payload.student_user_id)
+        student_res = await self.db.execute(student_stmt)
+        student = student_res.scalar_one_or_none()
+
+        if not student:
+            raise EntityNotFoundError(f"Student user {payload.student_user_id} not found")
+
+        if student.role != UserRole.STUDENT:
+            raise ConflictError(f"User {payload.student_user_id} has role '{student.role}', not STUDENT")
+
+        if student.account_status != AccountStatus.ACTIVE:
+            raise ConflictError(
+                f"Cannot enroll face for student {payload.student_user_id} with account status '{student.account_status}'"
+            )
+
+        # 2. Verify operator authorization scope
+        await self._verify_operator_enrollment_scope(operator, payload.student_user_id)
+
+        # 3. Validate template payload
+        raw_bytes = self.validate_biometric_payload(payload)
+        actual_sample_count = max(payload.sample_count, len(raw_bytes) // (payload.embedding_dimension * 4))
+
+        # 4. Atomic upsert into StudentFaceProfile
+        profile_stmt = select(StudentFaceProfile).where(
+            StudentFaceProfile.student_user_id == payload.student_user_id
+        )
+        profile_res = await self.db.execute(profile_stmt)
+        profile = profile_res.scalar_one_or_none()
+
+        now = datetime.now(timezone.utc)
+        is_re_enrollment = False
+
+        if profile:
+            is_re_enrollment = profile.registration_state == FaceRegistrationStatus.REGISTERED
+            profile.registration_state = FaceRegistrationStatus.REGISTERED
+            profile.active_model_version = payload.active_model_version
+            profile.embedding_dimension = payload.embedding_dimension
+            profile.sample_count = actual_sample_count
+            profile.embedding_blob = raw_bytes
+            profile.quality_score = payload.quality_score
+            profile.last_validated_at = now
+        else:
+            profile = StudentFaceProfile(
+                student_user_id=payload.student_user_id,
+                registration_state=FaceRegistrationStatus.REGISTERED,
+                active_model_version=payload.active_model_version,
+                embedding_dimension=payload.embedding_dimension,
+                sample_count=actual_sample_count,
+                embedding_blob=raw_bytes,
+                quality_score=payload.quality_score,
+                last_validated_at=now,
+            )
+            self.db.add(profile)
+
+        profile.student_user = student
+        student.face_profile = profile
+
+        await self.db.flush()
+        await self.db.refresh(profile)
+
+        # 5. Operational Audit Event (Invariant: zero embeddings or raw images logged)
+        logger.info(
+            f"BIOMETRIC_AUDIT: action=ENROLLMENT operator_id={operator.id} operator_role={operator.role} "
+            f"student_id={payload.student_user_id} model={payload.active_model_version} "
+            f"dim={payload.embedding_dimension} samples={payload.sample_count} "
+            f"quality={payload.quality_score:.3f} re_enrollment={is_re_enrollment}"
+        )
+
+        return FaceEnrollmentResponse(
+            profile_id=profile.id,
+            student_user_id=profile.student_user_id,
+            registration_state=profile.registration_state,
+            active_model_version=profile.active_model_version,
+            embedding_dimension=profile.embedding_dimension,
+            sample_count=profile.sample_count,
+            quality_score=profile.quality_score,
+            enrolled_at=profile.last_validated_at or now,
+            is_re_enrollment=is_re_enrollment,
+        )
+
+    async def revoke_student_face(
+        self,
+        operator: User,
+        payload: FaceRevocationRequest,
+    ) -> FaceRevocationResponse:
+        """
+        Revoke a student's biometric enrollment, setting state to UNREGISTERED and purging template bytes.
+        """
+        # 1. Verify student exists
+        student_stmt = select(User).where(User.id == payload.student_user_id)
+        student_res = await self.db.execute(student_stmt)
+        student = student_res.scalar_one_or_none()
+
+        if not student:
+            raise EntityNotFoundError(f"Student user {payload.student_user_id} not found")
+
+        # 2. Verify operator authorization scope
+        if operator.role == UserRole.STUDENT:
+            raise OutOfScopeError("Students are not authorized to revoke biometric profiles")
+        await self._verify_operator_enrollment_scope(operator, payload.student_user_id)
+
+        # 3. Fetch profile and update
+        profile_stmt = select(StudentFaceProfile).where(
+            StudentFaceProfile.student_user_id == payload.student_user_id
+        )
+        profile_res = await self.db.execute(profile_stmt)
+        profile = profile_res.scalar_one_or_none()
+
+        now = datetime.now(timezone.utc)
+
+        if not profile:
+            profile = StudentFaceProfile(
+                student_user_id=payload.student_user_id,
+                registration_state=FaceRegistrationStatus.UNREGISTERED,
+                sample_count=0,
+                last_validated_at=now,
+            )
+            self.db.add(profile)
+        else:
+            profile.registration_state = FaceRegistrationStatus.UNREGISTERED
+            profile.active_model_version = None
+            profile.embedding_dimension = None
+            profile.sample_count = 0
+            profile.embedding_blob = None
+            profile.quality_score = None
+            profile.last_validated_at = now
+
+        await self.db.flush()
+        await self.db.refresh(profile)
+
+        # 4. Operational Audit Event
+        logger.info(
+            f"BIOMETRIC_AUDIT: action=REVOCATION operator_id={operator.id} operator_role={operator.role} "
+            f"student_id={payload.student_user_id} reason='{payload.revocation_reason}'"
+        )
+
+        return FaceRevocationResponse(
+            student_user_id=payload.student_user_id,
+            registration_state=FaceRegistrationStatus.UNREGISTERED,
+            revoked_at=now,
+            revocation_reason=payload.revocation_reason,
+        )
+
+    async def get_assignment_gallery(
+        self,
+        operator: User,
+        teaching_assignment_id: uuid.UUID,
+        session_date: Optional[date] = None,
+        correlation_id: Optional[str] = None,
+    ) -> AssignmentGalleryResponse:
+        """
+        Retrieve authorized reference templates for all actively enrolled, registered students in an assignment's section.
+        Enforces:
+        - Operator authorization for the assignment (assigned faculty, valid substitute, or Admin).
+        - Date-bounded enrollment eligibility (effective_start_date <= date <= effective_end_date).
+        - Student account status == ACTIVE.
+        - Face registration state == REGISTERED with non-null embedding.
+        - Deterministic freshness hash (gallery_version).
+        - Operational audit logging (zero embeddings logged).
+        - Rate limiting & rapid repetition anomaly detection.
+        """
+        # Rate limiting and rapid repeated retrieval detection
+        now_ts = datetime.now(timezone.utc).timestamp()
+        rate_key = (operator.id, teaching_assignment_id)
+        history = _recent_gallery_retrievals.setdefault(rate_key, [])
+        _recent_gallery_retrievals[rate_key] = [t for t in history if now_ts - t < 60.0]
+        _recent_gallery_retrievals[rate_key].append(now_ts)
+        retrieval_count_in_window = len(_recent_gallery_retrievals[rate_key])
+        if retrieval_count_in_window > 10:
+            logger.warning(
+                "[GALLERY_RATE_LIMIT] Rapid repeated gallery retrieval detected: operator_id=%s "
+                "assignment_id=%s count=%d in 60s",
+                operator.id,
+                teaching_assignment_id,
+                retrieval_count_in_window,
+            )
+
+        eval_date = session_date or date.today()
+
+        # 1. Fetch teaching assignment
+        ta_stmt = (
+            select(TeachingAssignment)
+            .options(
+                selectinload(TeachingAssignment.class_section),
+                selectinload(TeachingAssignment.academic_term),
+            )
+            .where(TeachingAssignment.id == teaching_assignment_id)
+        )
+        ta_res = await self.db.execute(ta_stmt)
+        ta = ta_res.scalar_one_or_none()
+
+        if not ta:
+            raise EntityNotFoundError(f"Teaching assignment {teaching_assignment_id} not found")
+
+        if not ta.is_active:
+            raise OutOfScopeError(f"Teaching assignment {teaching_assignment_id} is inactive")
+
+        # 2. Check operator authorization (strict: no universal Admin bypass)
+        # Operator must be assigned faculty or valid substitute for this specific assignment
+        is_direct_faculty = (ta.faculty_user_id == operator.id)
+        is_valid_substitute = False
+
+        if not is_direct_faculty:
+            deleg_stmt = select(SubstituteDelegation).where(
+                and_(
+                    SubstituteDelegation.teaching_assignment_id == teaching_assignment_id,
+                    SubstituteDelegation.substitute_faculty_user_id == operator.id,
+                    SubstituteDelegation.status == DelegationStatus.ACTIVE,
+                    SubstituteDelegation.start_date <= eval_date,
+                    SubstituteDelegation.end_date >= eval_date,
+                )
+            )
+            deleg_res = await self.db.execute(deleg_stmt)
+            is_valid_substitute = deleg_res.scalar_one_or_none() is not None
+
+        if not is_direct_faculty and not is_valid_substitute:
+            raise OutOfScopeError(
+                f"User {operator.id} is not authorized to access gallery for assignment {teaching_assignment_id} (must be assigned faculty or valid substitute)"
+            )
+
+        # Validate operator active institution membership
+        if ta.class_section and getattr(ta.class_section, "institution_id", None):
+            inst_id = ta.class_section.institution_id
+            op_mem_stmt = select(InstitutionMembership).where(
+                InstitutionMembership.user_id == operator.id
+            )
+            op_mems = (await self.db.execute(op_mem_stmt)).scalars().all()
+            if op_mems:
+                has_active = any(m.institution_id == inst_id and m.status == MembershipStatus.ACTIVE for m in op_mems)
+                if not has_active:
+                    raise OutOfScopeError(
+                        f"User {operator.id} does not have an active membership in institution {inst_id}"
+                    )
+
+        # 3. Query active, date-eligible students in this section
+        enr_stmt = (
+            select(StudentEnrollment)
+            .options(
+                selectinload(StudentEnrollment.student_user).selectinload(User.face_profile)
+            )
+            .where(
+                and_(
+                    StudentEnrollment.class_section_id == ta.class_section_id,
+                    StudentEnrollment.enrollment_status.in_(
+                        [EnrollmentStatus.ACTIVE, EnrollmentStatus.TRANSFERRED, EnrollmentStatus.COMPLETED]
+                    ),
+                    StudentEnrollment.effective_start_date <= eval_date,
+                    or_(
+                        StudentEnrollment.effective_end_date.is_(None),
+                        StudentEnrollment.effective_end_date >= eval_date,
+                    ),
+                )
+            )
+            .order_by(StudentEnrollment.student_user_id)
+        )
+        enr_res = await self.db.execute(enr_stmt)
+        enrollments = enr_res.scalars().all()
+
+
+        templates: List[GalleryStudentTemplate] = []
+        hash_parts: List[str] = [str(teaching_assignment_id)]
+
+        for enr in enrollments:
+            user = enr.student_user
+            if not user or user.account_status != AccountStatus.ACTIVE:
+                continue
+
+            # Exclude students without active membership in the assignment's institution
+            if ta.class_section and getattr(ta.class_section, "institution_id", None):
+                inst_id = ta.class_section.institution_id
+                stu_mem_stmt = select(InstitutionMembership).where(
+                    InstitutionMembership.user_id == user.id
+                )
+                stu_mems = (await self.db.execute(stu_mem_stmt)).scalars().all()
+                if stu_mems:
+                    has_active = any(m.institution_id == inst_id and m.status == MembershipStatus.ACTIVE for m in stu_mems)
+                    if not has_active:
+                        continue
+
+            fp = user.face_profile
+            if not fp or fp.registration_state != FaceRegistrationStatus.REGISTERED or not fp.embedding_blob:
+                continue
+
+            exp_dim = SUPPORTED_MODELS.get(fp.active_model_version or "", fp.embedding_dimension or 512)
+            chunk_size = exp_dim * 4
+            total_bytes = len(fp.embedding_blob)
+            num_samples = max(1, total_bytes // chunk_size)
+            updated_at = fp.last_validated_at or fp.updated_at or datetime.now(timezone.utc)
+
+            for s_idx in range(num_samples):
+                start_idx = s_idx * chunk_size
+                end_idx = start_idx + chunk_size
+                sample_bytes = fp.embedding_blob[start_idx:end_idx] if end_idx <= total_bytes else fp.embedding_blob[start_idx:]
+                b64_embedding = base64.b64encode(sample_bytes).decode("ascii")
+
+                templates.append(
+                    GalleryStudentTemplate(
+                        student_user_id=user.id,
+                        institutional_id=user.institutional_id,
+                        student_name=user.full_name,
+                        embedding_base64=b64_embedding,
+                        sample_index=s_idx,
+                        model_version=fp.active_model_version or "Unknown",
+                        quality_score=fp.quality_score or 0.0,
+                        updated_at=updated_at,
+                    )
+                )
+            hash_parts.append(f"{user.id}:{updated_at.isoformat()}:{num_samples}")
+
+        # Deterministic gallery freshness version hash
+        raw_hash_string = "|".join(hash_parts)
+        gallery_version = hashlib.sha256(raw_hash_string.encode("utf-8")).hexdigest()[:16]
+
+        # Operational Audit Event (Invariant: zero embeddings or raw templates logged)
+        cid = correlation_id or f"gallery-{uuid.uuid4().hex[:12]}"
+        from src.services.shadow_evaluator import derive_actor_pseudonym
+        inst_ctx_id = (
+            str(ta.class_section.institution_id)
+            if (ta.class_section and getattr(ta.class_section, "institution_id", None))
+            else "NONE"
+        )
+        logger.info(
+            "[BIOMETRIC_GALLERY_AUDIT] action=GALLERY_SYNC operator_id=%s operator_pseudonym=%s "
+            "teaching_assignment_id=%s institution_id=%s timestamp=%s template_count=%d correlation_id=%s",
+            operator.id,
+            derive_actor_pseudonym(operator.id),
+            ta.id,
+            inst_ctx_id,
+            datetime.now(timezone.utc).isoformat(),
+            len(templates),
+            cid,
+        )
+
+        return AssignmentGalleryResponse(
+            teaching_assignment_id=ta.id,
+            class_section_id=ta.class_section_id,
+            academic_term_id=ta.academic_term_id,
+            gallery_version=gallery_version,
+            template_count=len(templates),
+            templates=templates,
+        )
+
+===== src/services/attendance_service.py =====
+from datetime import date, datetime, timezone
+from typing import List, Optional, Tuple
+import uuid
+from sqlalchemy import and_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from src.core.exceptions import (
+    ConflictError,
+    DuplicateSessionError,
+    EligibilityError,
+    EntityNotFoundError,
+    OutOfScopeError,
+)
+from src.models.access_control import InstitutionMembership
+from src.models.assignment import TeachingAssignment, SubstituteDelegation, DelegationStatus
+from src.models.attendance import (
+    AttendanceRecord,
+    AttendanceSession,
+    AttendanceSessionStatus,
+    AttendanceStatus,
+    MarkSource,
+    SessionApplicability,
+)
+from src.models.user import User, UserRole
+from src.schemas.attendance import (
+    BatchSyncRequest,
+    BatchSyncResponse,
+    BatchSyncResultItem,
+    SubmitAttendanceSessionRequest,
+    SyncResultStatus,
+)
+from src.services.enrollment_service import EnrollmentService
+from src.services.scoping_service import ScopingService
+
+
+class AttendanceService:
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def sync_session(
+        self,
+        current_user: User,
+        session_req: SubmitAttendanceSessionRequest,
+    ) -> BatchSyncResultItem:
+        """
+        Synchronize a single client-finalized attendance session.
+        Applies idempotency, canonical payload hash verification, faculty authorization,
+        date-bounded roster eligibility, server-derived count computation, and ACID commit.
+        Guarantees exactly-once logical persistence under retried synchronization.
+        Enforces privacy boundary: zero raw classroom images, face crops, or biometric embedding
+        vectors enter the backend sync payload or tables; candidate confidence is preserved strictly
+        as derived recognition metadata where required by the attendance schema.
+        """
+        computed_hash = session_req.compute_canonical_hash()
+
+        # 1. Idempotency Check by client_session_uuid
+        stmt = (
+            select(AttendanceSession)
+            .where(AttendanceSession.client_session_uuid == session_req.client_session_uuid)
+        )
+        res = await self.db.execute(stmt)
+        existing_by_uuid = res.scalar_one_or_none()
+
+        if existing_by_uuid:
+            # Check for content tampering/divergence on retry
+            if existing_by_uuid.payload_hash and existing_by_uuid.payload_hash != computed_hash:
+                return BatchSyncResultItem(
+                    client_session_uuid=session_req.client_session_uuid,
+                    status=SyncResultStatus.CONFLICT,
+                    server_session_id=existing_by_uuid.id,
+                    error_message=(
+                        f"Session {session_req.client_session_uuid} was already synchronized with different "
+                        "attendance decisions. Silent overwrite is forbidden; post-finalization amendment required."
+                    ),
+                    records_count=existing_by_uuid.records_count,
+                    present_count=existing_by_uuid.present_count,
+                    absent_count=existing_by_uuid.absent_count,
+                    excused_count=existing_by_uuid.excused_count,
+                )
+
+            # Identical payload retry - deterministic idempotent ACK
+            return BatchSyncResultItem(
+                client_session_uuid=session_req.client_session_uuid,
+                status=SyncResultStatus.ALREADY_SYNCED,
+                server_session_id=existing_by_uuid.id,
+                error_message=None,
+                records_count=existing_by_uuid.records_count,
+                present_count=existing_by_uuid.present_count,
+                absent_count=existing_by_uuid.absent_count,
+                excused_count=existing_by_uuid.excused_count,
+            )
+
+        # 2. Slot Collision Check by (teaching_assignment_id, session_date, period_slot_or_sequence)
+        slot_stmt = select(AttendanceSession).where(
+            and_(
+                AttendanceSession.teaching_assignment_id == session_req.teaching_assignment_id,
+                AttendanceSession.session_date == session_req.session_date,
+                AttendanceSession.period_slot_or_sequence == session_req.period_slot_or_sequence,
+            )
+        )
+        slot_res = await self.db.execute(slot_stmt)
+        existing_by_slot = slot_res.scalar_one_or_none()
+
+        if existing_by_slot:
+            return BatchSyncResultItem(
+                client_session_uuid=session_req.client_session_uuid,
+                status=SyncResultStatus.CONFLICT,
+                server_session_id=existing_by_slot.id,
+                error_message=(
+                    f"Session slot already finalized for assignment {session_req.teaching_assignment_id} "
+                    f"on {session_req.session_date} slot {session_req.period_slot_or_sequence} "
+                    f"(existing session ID: {existing_by_slot.id})"
+                ),
+            )
+
+        # 3. Faculty Authorization & Scope Verification
+        scoping_service = ScopingService(self.db)
+        delegation_id: Optional[uuid.UUID] = None
+
+        if current_user.role != UserRole.ADMIN:
+            try:
+                is_auth, active_delg_id = await scoping_service.verify_faculty_scope(
+                    faculty_user_id=current_user.id,
+                    teaching_assignment_id=session_req.teaching_assignment_id,
+                    session_date=session_req.session_date,
+                )
+                delegation_id = active_delg_id
+            except (OutOfScopeError, EntityNotFoundError) as e:
+                return BatchSyncResultItem(
+                    client_session_uuid=session_req.client_session_uuid,
+                    status=SyncResultStatus.REJECTED,
+                    error_message=f"Authorization rejected: {str(e)}",
+                )
+
+        # Fetch teaching assignment for section details & regular faculty attribution
+        ta_stmt = select(TeachingAssignment).where(TeachingAssignment.id == session_req.teaching_assignment_id)
+        ta_res = await self.db.execute(ta_stmt)
+        assignment = ta_res.scalar_one_or_none()
+
+        if not assignment:
+            return BatchSyncResultItem(
+                client_session_uuid=session_req.client_session_uuid,
+                status=SyncResultStatus.REJECTED,
+                error_message=f"Teaching assignment {session_req.teaching_assignment_id} not found",
+            )
+
+        regular_faculty_id = assignment.faculty_user_id
+        conducting_faculty_id = current_user.id
+
+        # 3b. Timetable Entry Validation (if supplied by client)
+        tt_entry_id = getattr(session_req, "timetable_entry_id", None)
+        if tt_entry_id:
+            from src.models.academic import TimetableEntry
+            tt_stmt = select(TimetableEntry).where(TimetableEntry.id == tt_entry_id)
+            tt_res = await self.db.execute(tt_stmt)
+            tt_entry = tt_res.scalar_one_or_none()
+            if not tt_entry:
+                return BatchSyncResultItem(
+                    client_session_uuid=session_req.client_session_uuid,
+                    status=SyncResultStatus.REJECTED,
+                    error_message=f"Timetable entry {tt_entry_id} not found",
+                )
+            if tt_entry.teaching_assignment_id != session_req.teaching_assignment_id:
+                return BatchSyncResultItem(
+                    client_session_uuid=session_req.client_session_uuid,
+                    status=SyncResultStatus.REJECTED,
+                    error_message=(
+                        f"Timetable entry {tt_entry_id} belongs to teaching assignment "
+                        f"{tt_entry.teaching_assignment_id}, not {session_req.teaching_assignment_id}"
+                    ),
+                )
+
+        # 4. Roster & Date-Bounded Student Eligibility Validation
+        enrollment_service = EnrollmentService(self.db)
+        eligible_students = await enrollment_service.get_eligible_students_for_section(
+            class_section_id=assignment.class_section_id,
+            session_date=session_req.session_date,
+        )
+        eligible_student_ids = {s.student_user_id for s in eligible_students}
+
+        # Check for students submitted in records who are not in eligible cohort
+        ineligible_ids = []
+        for rec in session_req.records:
+            if rec.student_user_id not in eligible_student_ids:
+                ineligible_ids.append(str(rec.student_user_id))
+
+        if ineligible_ids:
+            return BatchSyncResultItem(
+                client_session_uuid=session_req.client_session_uuid,
+                status=SyncResultStatus.REJECTED,
+                error_message=(
+                    f"Submission contains {len(ineligible_ids)} student(s) not eligible for section "
+                    f"{assignment.class_section_id} on {session_req.session_date}: {ineligible_ids[:5]}"
+                ),
+            )
+
+        # In COUNTED sessions, verify all eligible students are accounted for
+        if session_req.applicability_status == SessionApplicability.COUNTED:
+            submitted_ids = {rec.student_user_id for rec in session_req.records}
+            missing_ids = eligible_student_ids - submitted_ids
+            if missing_ids:
+                return BatchSyncResultItem(
+                    client_session_uuid=session_req.client_session_uuid,
+                    status=SyncResultStatus.REJECTED,
+                    error_message=(
+                        f"Incomplete submission for COUNTED session: {len(missing_ids)} eligible student(s) "
+                        f"omitted from final attendance roster."
+                    ),
+                )
+
+        # 5. Server-Derived Counts (Do not trust client totals blindly)
+        present_count = sum(1 for r in session_req.records if r.attendance_status == AttendanceStatus.PRESENT)
+        absent_count = sum(1 for r in session_req.records if r.attendance_status == AttendanceStatus.ABSENT)
+        excused_count = sum(1 for r in session_req.records if r.attendance_status == AttendanceStatus.EXCUSED)
+        records_count = len(session_req.records)
+
+        # 6. Atomic Database Transaction Commit
+        try:
+            # Resolve memberships for provenance
+            actor_mem_id = getattr(session_req, "actor_membership_id", None)
+            if not actor_mem_id:
+                m_res = await self.db.execute(
+                    select(InstitutionMembership.id).where(InstitutionMembership.user_id == current_user.id)
+                )
+                actor_mem_id = m_res.scalar_one_or_none()
+
+            cond_mem_id = None
+            if conducting_faculty_id == current_user.id and actor_mem_id:
+                cond_mem_id = actor_mem_id
+            else:
+                m_res = await self.db.execute(
+                    select(InstitutionMembership.id).where(InstitutionMembership.user_id == conducting_faculty_id)
+                )
+                cond_mem_id = m_res.scalar_one_or_none()
+
+            effective_delegation_id = getattr(session_req, "delegation_id", None)
+
+            new_session = AttendanceSession(
+                id=uuid.uuid4(),
+                institution_id=assignment.institution_id if hasattr(assignment, "institution_id") and assignment.institution_id else None,
+                client_session_uuid=session_req.client_session_uuid,
+                teaching_assignment_id=session_req.teaching_assignment_id,
+                timetable_entry_id=getattr(session_req, "timetable_entry_id", None),
+                session_date=session_req.session_date,
+                period_slot_or_sequence=session_req.period_slot_or_sequence,
+                applicability_status=session_req.applicability_status,
+                status_reason=session_req.status_reason,
+                regular_faculty_user_id=regular_faculty_id,
+                conducting_faculty_user_id=conducting_faculty_id,
+                substitute_delegation_id=delegation_id,
+                delegation_id=effective_delegation_id,
+                authorizing_role_assignment_id=getattr(session_req, "authorizing_role_assignment_id", None),
+                finalizing_actor_membership_id=actor_mem_id,
+                permission_code="attendance.session.record",
+                matched_scope_type="TEACHING_ASSIGNMENT",
+                matched_scope_id=session_req.teaching_assignment_id,
+                session_status=AttendanceSessionStatus.FINALIZED,
+                finalized_at=session_req.finalized_at,
+                payload_hash=computed_hash,
+                records_count=records_count,
+                present_count=present_count,
+                absent_count=absent_count,
+                excused_count=excused_count,
+            )
+            self.db.add(new_session)
+            await self.db.flush()
+
+            for rec in session_req.records:
+                record_entity = AttendanceRecord(
+                    id=uuid.uuid4(),
+                    attendance_session_id=new_session.id,
+                    student_user_id=rec.student_user_id,
+                    attendance_status=rec.attendance_status,
+                    mark_source=rec.mark_source,
+                    candidate_confidence=rec.candidate_confidence,
+                    recorded_at=rec.recorded_at,
+                )
+                self.db.add(record_entity)
+
+            await self.db.flush()
+            await self.db.commit()
+
+            # Emit in-app notifications
+            try:
+                from src.services.notification_service import NotificationService
+                notif_service = NotificationService(self.db)
+                # 1. Notify conducting faculty
+                await notif_service.create_notification(
+                    user_id=conducting_faculty_id,
+                    title="Attendance Session Synchronized",
+                    message=f"Session for Period {session_req.period_slot_or_sequence} on {session_req.session_date} was synchronized ({present_count} present, {absent_count} absent).",
+                    category="ATTENDANCE",
+                    priority="NORMAL",
+                    link_type="ATTENDANCE_SESSION",
+                    link_id=str(new_session.id),
+                    deduplication_key=f"sync_{new_session.id}",
+                )
+                # 2. Notify students of their recorded attendance
+                for rec in session_req.records:
+                    await notif_service.create_notification(
+                        user_id=rec.student_user_id,
+                        title="Class Attendance Recorded",
+                        message=f"Your attendance for Period {session_req.period_slot_or_sequence} on {session_req.session_date} was marked {rec.attendance_status.value}.",
+                        category="ATTENDANCE",
+                        priority="HIGH" if rec.attendance_status.value == "ABSENT" else "NORMAL",
+                        link_type="STUDENT_ATTENDANCE",
+                        link_id=str(new_session.id),
+                        deduplication_key=f"att_{new_session.id}_{rec.student_user_id}",
+                    )
+            except Exception as notif_err:
+                # Notifications should never fail session synchronization
+                pass
+
+            return BatchSyncResultItem(
+                client_session_uuid=session_req.client_session_uuid,
+                status=SyncResultStatus.SYNCED,
+                server_session_id=new_session.id,
+                error_message=None,
+                records_count=records_count,
+                present_count=present_count,
+                absent_count=absent_count,
+                excused_count=excused_count,
+            )
+        except IntegrityError as e:
+            # Catch concurrent race condition (e.g., simultaneous duplicate POST)
+            await self.db.rollback()
+            # If the integrity violation is on client_session_uuid, fetch the existing session and return ALREADY_SYNCED
+            if "uq_attendance_session_client_uuid" in str(e.orig):
+                res_check = await self.db.execute(
+                    select(AttendanceSession).where(
+                        AttendanceSession.client_session_uuid == session_req.client_session_uuid
+                    )
+                )
+                existing = res_check.scalar_one_or_none()
+                if existing:
+                    return BatchSyncResultItem(
+                        client_session_uuid=session_req.client_session_uuid,
+                        status=SyncResultStatus.ALREADY_SYNCED,
+                        server_session_id=existing.id,
+                        error_message=None,
+                        records_count=existing.records_count,
+                        present_count=existing.present_count,
+                        absent_count=existing.absent_count,
+                        excused_count=existing.excused_count,
+                    )
+            return BatchSyncResultItem(
+                client_session_uuid=session_req.client_session_uuid,
+                status=SyncResultStatus.CONFLICT,
+                error_message=f"Database integrity constraint violation during concurrent sync: {str(e.orig)}",
+            )
+
+    async def sync_batch(
+        self,
+        current_user: User,
+        batch_req: BatchSyncRequest,
+    ) -> BatchSyncResponse:
+        """
+        Synchronize multiple sessions sequentially within a single request.
+        """
+        results: List[BatchSyncResultItem] = []
+        for s in batch_req.sessions:
+            res = await self.sync_session(current_user, s)
+            results.append(res)
+        return BatchSyncResponse(results=results)
+
+===== src/services/amendment_service.py =====
+from datetime import date, datetime, timezone
+from typing import List, Optional
+import uuid
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.config import get_settings
+from src.core.exceptions import (
+    AmendmentWindowExpiredError,
+    AttendanceDomainError,
+    EntityNotFoundError,
+    OutOfScopeError,
+    StaleAmendmentError,
+    UnauthorizedRoleError,
+)
+from src.models.attendance import (
+    AmendmentRole,
+    AttendanceAmendmentAudit,
+    AttendanceRecord,
+    AttendanceSession,
+    AttendanceSessionStatus,
+    AttendanceStatus,
+    MarkSource,
+)
+from src.models.user import User, UserRole
+
+
+class AmendmentService:
+    """
+    Domain service orchestrating post-finalization attendance amendments (Phase 9 / FR-027).
+    Enforces:
+    1. Assigned regular faculty can amend finalized attendance records within configured
+       window (defaulting to 7 days).
+    2. Substitute faculty are strictly excluded from post-finalization amendments.
+    3. Beyond the correction window, only Administrators can make amendments.
+    4. Immutable audit trail generated on every amendment with check constraints
+       (status changed, reason length >= 10).
+    5. Session aggregate counts and attendance percentages remain immediately consistent.
+    """
+
+    def __init__(self, db: AsyncSession, correction_window_days: Optional[int] = None):
+        self.db = db
+        settings = get_settings()
+        self.correction_window_days = (
+            correction_window_days
+            if correction_window_days is not None
+            else settings.ATTENDANCE_CORRECTION_WINDOW_DAYS
+        )
+
+    async def amend_attendance_record(
+        self,
+        session_id: uuid.UUID,
+        student_user_id: uuid.UUID,
+        new_status: AttendanceStatus,
+        amendment_reason: str,
+        current_user: User,
+        eval_date: Optional[date] = None,
+        client_amendment_id: Optional[uuid.UUID] = None,
+        expected_previous_status: Optional[AttendanceStatus] = None,
+    ) -> AttendanceAmendmentAudit:
+        """
+        Amend a single student's attendance record in a finalized attendance session.
+        Commits audit record and updates session aggregates in an atomic transaction.
+        Supports client_amendment_id for exactly-once idempotency under retries and
+        expected_previous_status for optimistic concurrency protection.
+        """
+        # 0. Idempotency Check: if client_amendment_id already exists, return existing audit
+        if client_amendment_id is not None:
+            existing_audit_stmt = select(AttendanceAmendmentAudit).where(
+                AttendanceAmendmentAudit.client_amendment_id == client_amendment_id
+            )
+            existing_audit_res = await self.db.execute(existing_audit_stmt)
+            existing_audit = existing_audit_res.scalar_one_or_none()
+            if existing_audit is not None:
+                setattr(existing_audit, "is_already_synced", True)
+                return existing_audit
+
+        # 1. Validate amendment reason length
+        cleaned_reason = (amendment_reason or "").strip()
+        if len(cleaned_reason) < 10:
+            raise AttendanceDomainError(
+                "Amendment reason must contain at least 10 non-whitespace characters."
+            )
+
+        # 2. Fetch attendance session
+        session_stmt = select(AttendanceSession).where(AttendanceSession.id == session_id)
+        session_res = await self.db.execute(session_stmt)
+        session = session_res.scalar_one_or_none()
+
+        if not session:
+            raise EntityNotFoundError(f"Attendance session {session_id} not found.")
+
+        # 3. Verify session finalization status
+        if session.session_status not in (AttendanceSessionStatus.FINALIZED, AttendanceSessionStatus.SYNCED):
+            raise AttendanceDomainError("Cannot amend an unfinalized attendance session.")
+
+        # 4. Enforce Amending Role & Correction Window Rules
+        amendment_role: AmendmentRole
+
+        if current_user.role == UserRole.ADMIN:
+            # Administrators have global override authority inside and beyond the window
+            amendment_role = AmendmentRole.ADMIN
+        elif current_user.role == UserRole.FACULTY:
+            # Only the regular assigned faculty holds post-finalization amendment authority
+            if current_user.id != session.regular_faculty_user_id:
+                # Strictly reject substitute faculty and unauthorized faculty
+                raise OutOfScopeError(
+                    "Substitute faculty are excluded from post-finalization amendments. "
+                    "Only the assigned regular faculty or an administrator may amend attendance."
+                )
+
+            # Check correction window
+            effective_date = eval_date or datetime.now(timezone.utc).date()
+            elapsed_days = (effective_date - session.session_date).days
+
+            if elapsed_days > self.correction_window_days:
+                raise AmendmentWindowExpiredError(
+                    f"Correction window of {self.correction_window_days} days has expired "
+                    f"(elapsed: {elapsed_days} days since session on {session.session_date}). "
+                    f"Administrative override required."
+                )
+
+            amendment_role = AmendmentRole.REGULAR_FACULTY
+        else:
+            raise UnauthorizedRoleError(
+                f"User with role {current_user.role.value} is not authorized to amend attendance."
+            )
+
+        # 5. Fetch target AttendanceRecord
+        record_stmt = select(AttendanceRecord).where(
+            AttendanceRecord.attendance_session_id == session.id,
+            AttendanceRecord.student_user_id == student_user_id,
+        )
+        record_res = await self.db.execute(record_stmt)
+        record = record_res.scalar_one_or_none()
+
+        if not record:
+            raise EntityNotFoundError(
+                f"Attendance record for student {student_user_id} not found in session {session_id}."
+            )
+
+        # 5.1 Optimistic Concurrency Check: If expected_previous_status is supplied, must match current DB status
+        if expected_previous_status is not None:
+            if record.attendance_status != expected_previous_status:
+                raise StaleAmendmentError(
+                    f"Optimistic concurrency conflict: student attendance status was changed to "
+                    f"{record.attendance_status.value} (expected: {expected_previous_status.value}). Refresh required."
+                )
+
+        # 6. Validate status transition
+        previous_status = record.attendance_status
+        if previous_status == new_status:
+            raise AttendanceDomainError(
+                f"Amendment must change attendance status. Current status is already {new_status.value}."
+            )
+
+        # 7. Apply updates to AttendanceRecord
+        record.attendance_status = new_status
+        record.mark_source = MarkSource.MANUAL_OVERRIDE
+
+        # 8. Recompute session aggregate counts
+        if previous_status == AttendanceStatus.PRESENT:
+            session.present_count = max(0, session.present_count - 1)
+        elif previous_status == AttendanceStatus.ABSENT:
+            session.absent_count = max(0, session.absent_count - 1)
+        elif previous_status == AttendanceStatus.EXCUSED:
+            session.excused_count = max(0, session.excused_count - 1)
+
+        if new_status == AttendanceStatus.PRESENT:
+            session.present_count += 1
+        elif new_status == AttendanceStatus.ABSENT:
+            session.absent_count += 1
+        elif new_status == AttendanceStatus.EXCUSED:
+            session.excused_count += 1
+
+        # 9. Insert immutable AttendanceAmendmentAudit entry
+        audit = AttendanceAmendmentAudit(
+            id=uuid.uuid4(),
+            client_amendment_id=client_amendment_id,
+            attendance_session_id=session.id,
+            student_user_id=student_user_id,
+            previous_status=previous_status,
+            new_status=new_status,
+            amending_user_id=current_user.id,
+            amendment_role=amendment_role,
+            amendment_reason=cleaned_reason,
+            amended_at=datetime.now(timezone.utc),
+        )
+        self.db.add(audit)
+        await self.db.flush()
+        setattr(audit, "is_already_synced", False)
+
+        # 10. Authority Notification Routing (Matrix Rule 1)
+        try:
+            from src.services.notification_service import NotificationRoutingService
+            await NotificationRoutingService.notify_attendance_amendment(
+                db=self.db,
+                session_id=session.id,
+                record_id=record.id,
+                student_user_id=student_user_id,
+                amending_user_id=current_user.id,
+                old_status=previous_status.value if hasattr(previous_status, "value") else str(previous_status),
+                new_status=new_status.value if hasattr(new_status, "value") else str(new_status),
+                reason=cleaned_reason,
+                conducting_faculty_user_id=session.created_by_faculty_user_id,
+                teaching_assignment_id=session.teaching_assignment_id,
+            )
+        except Exception as e:
+            import logging
+            logging.getLogger("klasio.notifications").warning(f"Failed to route amendment notification: {e}")
+
+        return audit
+
+    async def get_session_amendments(
+        self, session_id: uuid.UUID
+    ) -> List[AttendanceAmendmentAudit]:
+        """Retrieve all immutable amendment audit rows for a given attendance session."""
+        stmt = (
+            select(AttendanceAmendmentAudit)
+            .where(AttendanceAmendmentAudit.attendance_session_id == session_id)
+            .order_by(AttendanceAmendmentAudit.amended_at.asc())
+        )
+        res = await self.db.execute(stmt)
+        return list(res.scalars().all())
+
+    async def get_student_amendments(
+        self, student_user_id: uuid.UUID
+    ) -> List[AttendanceAmendmentAudit]:
+        """Retrieve all amendment audit rows for a given student across sessions."""
+        stmt = (
+            select(AttendanceAmendmentAudit)
+            .where(AttendanceAmendmentAudit.student_user_id == student_user_id)
+            .order_by(AttendanceAmendmentAudit.amended_at.desc())
+        )
+        res = await self.db.execute(stmt)
+        return list(res.scalars().all())
+
+===== src/api/v1/attendance.py =====
+from typing import List, Optional, Union
+import uuid
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.permissions import require_faculty_or_admin
+from src.database import get_db_session
+from src.models.user import User
+from src.schemas.attendance import (
+    BatchSyncRequest,
+    BatchSyncResponse,
+    BatchSyncResultItem,
+    SubmitAttendanceSessionRequest,
+    SyncResultStatus,
+)
+from src.schemas.audit import AmendmentAuditResponse, SubmitAmendmentRequest
+from src.schemas.request import (
+    ResolveAttendanceRequest,
+    StudentAttendanceRequestResponse,
+)
+from src.services.amendment_service import AmendmentService
+from src.services.attendance_service import AttendanceService
+from src.services.request_service import RequestService
+
+router = APIRouter(prefix="/api/v1/attendance", tags=["Attendance Synchronization"])
+
+
+@router.post(
+    "/sessions/sync",
+    response_model=BatchSyncResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Idempotently synchronize finalized attendance sessions",
+)
+async def sync_attendance_sessions(
+    payload: Union[BatchSyncRequest, SubmitAttendanceSessionRequest],
+    response: Response,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Synchronize finalized attendance sessions from mobile offline SQLite storage.
+    Supports single session payloads or batch session payloads.
+    Guarantees exactly-once logical persistence under retried synchronization via
+    client_session_uuid and canonical payload hash verification.
+    Enforces privacy boundary: zero raw classroom images, face crops, or biometric embedding
+    vectors are accepted; candidate confidence is preserved strictly as derived recognition metadata.
+    """
+    service = AttendanceService(db)
+
+    # 1. Handle Single Session Payload
+    if isinstance(payload, SubmitAttendanceSessionRequest):
+        result = await service.sync_session(current_user, payload)
+
+        if result.status == SyncResultStatus.SYNCED:
+            response.status_code = status.HTTP_201_CREATED
+            return BatchSyncResponse(results=[result])
+
+        elif result.status == SyncResultStatus.ALREADY_SYNCED:
+            response.status_code = status.HTTP_200_OK
+            return BatchSyncResponse(results=[result])
+
+        elif result.status == SyncResultStatus.CONFLICT:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "error": "CONFLICT",
+                    "status": "CONFLICT",
+                    "client_session_uuid": str(result.client_session_uuid),
+                    "message": result.error_message,
+                    "results": [result.model_dump(mode="json")],
+                },
+            )
+
+        elif result.status == SyncResultStatus.REJECTED:
+            err_msg = result.error_message or "Validation rejected"
+            status_code = (
+                status.HTTP_403_FORBIDDEN
+                if "Authorization" in err_msg or "not authorized" in err_msg
+                else status.HTTP_400_BAD_REQUEST
+            )
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "error": "VALIDATION_FAILED",
+                    "status": "REJECTED",
+                    "client_session_uuid": str(result.client_session_uuid),
+                    "message": err_msg,
+                    "results": [result.model_dump(mode="json")],
+                },
+            )
+
+    # 2. Handle Batch Sync Payload
+    batch_response = await service.sync_batch(current_user, payload)
+
+    # If all new sessions were created, return 201 Created
+    if all(r.status == SyncResultStatus.SYNCED for r in batch_response.results):
+        response.status_code = status.HTTP_201_CREATED
+
+    return batch_response
+
+
+@router.post(
+    "/sessions",
+    response_model=BatchSyncResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Submit and finalize an attendance session",
+)
+async def submit_attendance_session(
+    payload: SubmitAttendanceSessionRequest,
+    response: Response,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Submit and finalize a single attendance session.
+    Direct REST endpoint matching quickstart.md and tasks.md T059 specification.
+    """
+    return await sync_attendance_sessions(payload, response, current_user, db)
+
+
+
+@router.post(
+    "/sessions/{session_id}/amendments",
+    response_model=AmendmentAuditResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Amend attendance record for an enrolled student (audited)",
+)
+async def amend_attendance_session_record(
+    session_id: uuid.UUID,
+    payload: SubmitAmendmentRequest,
+    response: Response,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Amend an attendance record post-finalization.
+    Assigned regular faculty may amend within the institution-configurable correction window (default 7 days).
+    Substitute faculty are strictly excluded from post-finalization amendments.
+    Institutional Administrators can perform override amendments inside or outside the correction window.
+    Generates an immutable audit trail entry with previous and new status and mandatory reason.
+    Supports client_amendment_id for idempotent retry (HTTP 200) and expected_previous_status for concurrency.
+    """
+    service = AmendmentService(db)
+    audit = await service.amend_attendance_record(
+        session_id=session_id,
+        student_user_id=payload.student_user_id,
+        new_status=payload.new_status,
+        amendment_reason=payload.amendment_reason,
+        current_user=current_user,
+        client_amendment_id=payload.client_amendment_id,
+        expected_previous_status=payload.expected_previous_status,
+    )
+    if getattr(audit, "is_already_synced", False):
+        response.status_code = status.HTTP_200_OK
+    else:
+        response.status_code = status.HTTP_201_CREATED
+
+    return AmendmentAuditResponse.from_audit(audit)
+
+
+@router.get(
+    "/sessions/{session_id}/amendments",
+    response_model=List[AmendmentAuditResponse],
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve immutable amendment audit history for an attendance session",
+)
+async def get_session_amendment_history(
+    session_id: uuid.UUID,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Retrieve the chronological list of immutable amendment audit rows for a given attendance session.
+    """
+    service = AmendmentService(db)
+    audits = await service.get_session_amendments(session_id)
+    return [AmendmentAuditResponse.from_audit(a) for a in audits]
+
+
+@router.get(
+    "/requests",
+    response_model=List[StudentAttendanceRequestResponse],
+    status_code=status.HTTP_200_OK,
+    summary="List student attendance grievance requests for review",
+)
+async def list_reviewable_attendance_requests(
+    teaching_assignment_id: Optional[uuid.UUID] = None,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    service = RequestService(db)
+    return await service.list_reviewer_requests(current_user, teaching_assignment_id)
+
+
+@router.patch(
+    "/requests/{request_id}",
+    response_model=StudentAttendanceRequestResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Resolve student attendance grievance request (APPROVED or REJECTED)",
+)
+async def resolve_attendance_request(
+    request_id: uuid.UUID,
+    payload: ResolveAttendanceRequest,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    service = RequestService(db)
+    return await service.resolve_request(current_user, request_id, payload)
+
+
+===== src/api/v1/biometrics.py =====
+from fastapi import APIRouter, Depends, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.permissions import require_faculty_or_admin, require_roles
+from src.database import get_db_session
+from src.models.user import User, UserRole
+from src.schemas.biometrics import (
+    FaceEnrollmentRequest,
+    FaceEnrollmentResponse,
+    FaceRevocationRequest,
+    FaceRevocationResponse,
+)
+from src.services.biometric_service import BiometricService
+
+router = APIRouter(prefix="/api/v1/biometrics", tags=["Biometrics"])
+
+
+@router.post(
+    "/enrollment",
+    response_model=FaceEnrollmentResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Enroll or re-enroll a student face biometric template",
+)
+async def enroll_student_face(
+    payload: FaceEnrollmentRequest,
+    current_user: User = Depends(require_roles(UserRole.STUDENT, UserRole.FACULTY, UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Biometric enrollment endpoint.
+    Permits authenticated students to enroll their own biometric profile,
+    or authorized Faculty and Admin operators within their institutional scope.
+    Applies strict server-side validation on template dimension, L2 normalization,
+    quality score, and multi-sample count.
+    """
+    service = BiometricService(db)
+    return await service.enroll_student_face(operator=current_user, payload=payload)
+
+
+@router.post(
+    "/revoke",
+    response_model=FaceRevocationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Revoke a student face biometric template",
+)
+async def revoke_student_face(
+    payload: FaceRevocationRequest,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """
+    Biometric revocation endpoint.
+    Restricted to Admin or authorized Faculty teaching the student.
+    Sets registration state to UNREGISTERED and purges template data.
+    """
+    service = BiometricService(db)
+    return await service.revoke_student_face(operator=current_user, payload=payload)

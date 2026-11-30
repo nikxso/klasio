@@ -17,7 +17,11 @@
       "policy": "appVersion"
     },
     "ios": {
-      "icon": "./assets/expo.icon"
+      "icon": "./assets/expo.icon",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Klasio needs access to your Camera to scan classroom attendance and student registration."
+      },
+      "bundleIdentifier": "com.klasio.app"
     },
     "android": {
       "package": "com.klasio.app",
@@ -55,7 +59,8 @@
           "cameraPermissionText": "Klasio needs access to your Camera to scan classroom attendance and student registration.",
           "enableMicrophonePermission": false
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true,
