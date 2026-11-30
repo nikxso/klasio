@@ -129,6 +129,8 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
   // both orientations. Keep this experiment OFF until device A/B evidence exists.
   const [mirrorRearInputDebug, setMirrorRearInputDebug] = useState(false);
   const [embeddingOrientationMode, setEmbeddingOrientationMode] = useState<'normal' | 'auto'>('auto');
+  const [accelerationEnabled, setAccelerationEnabled] = useState(false);
+  const [accelerationToggleStatus, setAccelerationToggleStatus] = useState('CPU');
   const backDevice = useCameraDevice('back');
   const frontDevice = useCameraDevice('front');
   const device = cameraPosition === 'back' ? backDevice : frontDevice;
@@ -380,6 +382,23 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
     () => new DirectOnDeviceDetector(null, 0.35),
     []
   );
+
+  const handleSetAccelerationEnabled = useCallback(async (enabled: boolean) => {
+    setAccelerationEnabled(enabled);
+    setAccelerationToggleStatus(enabled ? 'Checking XNNPACK…' : 'Switching to CPU…');
+    try {
+      const status = await directDetector.setAccelerationEnabled(enabled);
+      if (!status) {
+        setAccelerationToggleStatus('Native toggle unavailable');
+        return;
+      }
+      setAccelerationToggleStatus(`${status.yunetProvider} / ${status.edgeFaceProvider} (${status.status})`);
+    } catch (error) {
+      setAccelerationEnabled(false);
+      setAccelerationToggleStatus('CPU fallback after toggle error');
+      console.warn('[DirectPerception] Acceleration toggle failed:', error);
+    }
+  }, [directDetector]);
 
   // Gallery initialization
   useEffect(() => {
@@ -1002,6 +1021,9 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
           if (timings && captureStartWall - lastTimingUpdateMsRef.current >= 250) {
             timings.jsRenderMs = performance.now() - captureStart;
             setDetailedTimings({ ...timings });
+            console.log(
+              `[PerceptionTiming] YuNet(${timings.yunetProvider ?? 'CPU'}) frameGrab=${timings.frameAcquisitionMs ?? 0}ms preprocess=${timings.preprocessMs ?? 0}ms inference=${timings.yunetInferenceMs ?? 0}ms postprocess=${timings.postprocessMs ?? 0}ms; EdgeFace(${timings.edgeFaceProvider ?? 'CPU'}) embedding=${timings.embeddingMs ?? 0}ms matching=${timings.matchingMs ?? 0}ms jsRender=${timings.jsRenderMs.toFixed(1)}ms`
+            );
             lastTimingUpdateMsRef.current = captureStartWall;
           }
         }
@@ -1026,6 +1048,14 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
       isMounted = false;
       if (activeTimerRef.current) clearTimeout(activeTimerRef.current);
       if (staleClearTimerRef.current) clearTimeout(staleClearTimerRef.current);
+      const releaseWhenIdle = () => {
+        if (inFlightCountRef.current > 0) {
+          setTimeout(releaseWhenIdle, 25);
+          return;
+        }
+        void directDetector.releaseCachedFrameBitmap().catch(() => {});
+      };
+      releaseWhenIdle();
     };
   }, [
     isCameraActive,
@@ -1174,6 +1204,9 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
     embeddingOrientationMode,
     setEmbeddingOrientationMode,
     setMirrorRearInputDebug,
+    accelerationEnabled,
+    accelerationToggleStatus,
+    handleSetAccelerationEnabled,
     handleSwitchCamera,
     isCameraActive,
     isPaused,

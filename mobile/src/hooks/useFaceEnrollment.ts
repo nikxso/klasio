@@ -3,6 +3,7 @@ import { findNodeHandle } from 'react-native';
 import { Camera } from 'react-native-vision-camera';
 
 import { API_BASE_URL } from '@/config/api';
+import { BIOMETRIC_CONFIG } from '@/config/biometrics';
 import { SessionStore } from '@/storage/sessionStore';
 import { RosterRepository } from '@/storage/rosterRepository';
 import {
@@ -72,12 +73,19 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
 
   const cancelLoop = useCallback(() => {
     loopActiveRef.current = false;
-    inFlightRef.current = false;
     photoStableStartMsRef.current = null;
     if (loopTimerRef.current) {
       clearTimeout(loopTimerRef.current);
       loopTimerRef.current = null;
     }
+    const releaseWhenIdle = () => {
+      if (inFlightRef.current) {
+        setTimeout(releaseWhenIdle, 25);
+        return;
+      }
+      void detectorRef.current.releaseCachedFrameBitmap().catch(() => {});
+    };
+    releaseWhenIdle();
   }, []);
 
   const submitBiometricProfile = useCallback(async () => {
@@ -215,12 +223,21 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         captureTimestampMs: now,
         data: '',
         rotationDegrees: 0,
+        cameraTag: nodeHandle,
       };
 
       let liveDetections: FaceDetectionResult[] = [];
       try {
         const detResult = await detectorRef.current.detectFacesDetailed(rawFrame);
         liveDetections = detResult.results || [];
+        if (detResult.captureTimestampMs != null) {
+          rawFrame.timestampMs = detResult.captureTimestampMs;
+          rawFrame.captureTimestampMs = detResult.captureTimestampMs;
+        }
+        if (detResult.frameWidth && detResult.frameHeight) {
+          rawFrame.width = detResult.frameWidth;
+          rawFrame.height = detResult.frameHeight;
+        }
       } catch {
         // Camera preview not bound or frame dropped
       }
@@ -378,7 +395,7 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
       const controller = new GuidedFaceEnrollmentController(embedderRef.current, {
         targetSamples: 3,
         stabilizationRequiredMs: 400,
-        minPairwiseConsistency: 0.60,
+        minPairwiseConsistency: BIOMETRIC_CONFIG.MIN_PAIRWISE_CONSISTENCY,
         expectedManifest: EDGEFACE_XS_MANIFEST,
         steps: ['FRONTAL', 'SLIGHT_LEFT', 'SLIGHT_RIGHT'],
         enforcePoseAngles: true,

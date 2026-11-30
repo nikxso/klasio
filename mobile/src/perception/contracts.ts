@@ -40,6 +40,8 @@ export interface RawFrame {
   uri?: string;
   frameId?: string;
   captureTimestampMs?: number;
+  /** Native camera view handle used only for same-frame on-device enrollment crops. */
+  cameraTag?: number | null;
 }
 
 export interface FaceDetectionResult {
@@ -507,6 +509,8 @@ export interface FaceCropInput {
   embedding?: Float32Array;
   embeddingBase64?: string;
   cameraTag?: number | null;
+  /** Refuse a later-frame native fallback when enrollment requires the detection bitmap. */
+  requireSameFrame?: boolean;
 }
 
 export type FaceAlignmentMode = 'NONE' | 'SIMILARITY_TRANSFORM_5PT';

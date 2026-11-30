@@ -67,6 +67,9 @@ export default function FacultyScanningScreen() {
     setMirrorRearInputDebug,
     embeddingOrientationMode,
     setEmbeddingOrientationMode,
+    accelerationEnabled,
+    accelerationToggleStatus,
+    handleSetAccelerationEnabled,
     handleSwitchCamera,
     isCameraActive,
     isPaused,
@@ -393,6 +396,31 @@ export default function FacultyScanningScreen() {
                       ]}
                     >
                       {embeddingOrientationMode.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={[styles.calibrationHeaderRow, { marginTop: 12 }]}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={styles.calibrationTitle}>XNNPACK acceleration (A/B)</Text>
+                    <Text style={styles.calibrationSubtitle}>
+                      Off by default. Enables XNNPACK for YuNet and EdgeFace after parity checks; unsupported or mismatched sessions use CPU. Requested {accelerationEnabled ? 'ON' : 'OFF'} · active {detailedTimings?.yunetProvider ?? 'CPU'} / {detailedTimings?.edgeFaceProvider ?? 'CPU'} · {accelerationToggleStatus}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[
+                      styles.calibrationTogglePill,
+                      accelerationEnabled && styles.calibrationTogglePillActive,
+                    ]}
+                    onPress={() => void handleSetAccelerationEnabled(!accelerationEnabled)}
+                  >
+                    <Text
+                      style={[
+                        styles.calibrationToggleText,
+                        accelerationEnabled && styles.calibrationToggleTextActive,
+                      ]}
+                    >
+                      {accelerationEnabled ? 'ON' : 'OFF'}
                     </Text>
                   </TouchableOpacity>
                 </View>

@@ -116,6 +116,45 @@ export class EdgeFaceEmbedder implements IFaceEmbedder, IFaceRecognizer {
 
     const tStart = performance.now();
 
+    // Guided enrollment must embed the exact preview bitmap that produced the
+    // accepted detection. embedFaces validates the native capture timestamp
+    // and crops from that cached full-resolution source frame.
+    if (input.requireSameFrame) {
+      const directPerception = getDirectPerceptionModule();
+      const captureTimestampMs = input.frame.captureTimestampMs;
+      if (
+        input.cameraTag == null ||
+        captureTimestampMs == null ||
+        !directPerception ||
+        typeof directPerception.embedFaces !== 'function'
+      ) {
+        throw new Error('[EdgeFaceEmbedder] Same-frame enrollment embedding is unavailable for this camera frame.');
+      }
+      const response = await directPerception.embedFaces(input.cameraTag, [{
+        box: input.box,
+        landmarks: input.landmarks || null,
+        expectedFrameCapturedAtMs: captureTimestampMs,
+      }]);
+      const vector = response?.[0]?.embedding;
+      if (!vector || vector.length !== this.embeddingDimension) {
+        throw new Error('[EdgeFaceEmbedder] Same-frame embedding returned an invalid vector.');
+      }
+      const totalMs = performance.now() - tStart;
+      return {
+        embedding: EdgeFaceEmbedder.l2Normalize(new Float32Array(vector)),
+        rawDimension: this.embeddingDimension,
+        isNormalized: true,
+        manifest: this.manifest,
+        timings: {
+          cropAndAlignmentMs: 0,
+          preprocessingMs: 0,
+          inferenceMs: 0,
+          normalizationMs: 0,
+          totalMs,
+        },
+      };
+    }
+
     // Priority 1: Genuine on-device ONNX neural embedding precomputed during detection
     if (input.embedding && input.embedding.length === this.embeddingDimension) {
       const normalizedVector = EdgeFaceEmbedder.l2Normalize(input.embedding);

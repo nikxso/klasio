@@ -31,6 +31,8 @@ export interface DetailedPerceptionTimings {
   yunetInferenceMs?: number;
   postprocessMs?: number;
   embeddingMs?: number;
+  yunetProvider?: string;
+  edgeFaceProvider?: string;
   matchingMs?: number;
   jsRenderMs?: number;
   frameConversionMs: number;        // Reading snapshot file to Blob + building FormData

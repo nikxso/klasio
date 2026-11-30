@@ -48,6 +48,42 @@ function cosineSim(v1, v2) {
 }
 
 test('FaceEmbedder — Unit & Invariant Test Suite', async (t) => {
+  await t.test('[0] Enrollment uses embedFaces with the detection frame timestamp', async () => {
+    const previousNativeModules = globalThis.NativeModules;
+    let request;
+    const vector = new Array(512).fill(0);
+    vector[0] = 1;
+    globalThis.NativeModules = {
+      DirectPerception: {
+        async embedFaces(cameraTag, faces) {
+          request = { cameraTag, face: faces[0] };
+          return [{ embedding: vector }];
+        },
+      },
+    };
+
+    try {
+      const embedder = new EdgeFaceEmbedder();
+      await embedder.initialize();
+      embedder.isTestFixtureMode = false;
+      const frame = { ...createDummyFrame(), cameraTag: 42, captureTimestampMs: 123456 };
+      await embedder.embed({
+        frame,
+        box: { x: 0.2, y: 0.2, width: 0.3, height: 0.4 },
+        landmarks: createCanonicalLandmarks(),
+        cameraTag: frame.cameraTag,
+        requireSameFrame: true,
+      });
+
+      assert.equal(request.cameraTag, 42);
+      assert.equal(request.face.expectedFrameCapturedAtMs, 123456);
+      assert.deepEqual(request.face.box, { x: 0.2, y: 0.2, width: 0.3, height: 0.4 });
+    } finally {
+      if (previousNativeModules === undefined) delete globalThis.NativeModules;
+      else globalThis.NativeModules = previousNativeModules;
+    }
+  });
+
   await t.test('[1] Initialization & Lifecycle: Throws before init, succeeds after init', async () => {
     const embedder = new EdgeFaceEmbedder();
     const input = {

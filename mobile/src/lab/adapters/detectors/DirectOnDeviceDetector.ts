@@ -37,6 +37,16 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     this.mirrorInputHorizontally = mirror;
   }
 
+  public async setAccelerationEnabled(enabled: boolean): Promise<{
+    enabled: boolean;
+    yunetProvider: string;
+    edgeFaceProvider: string;
+    status: string;
+  } | null> {
+    if (!DirectPerception?.setAccelerationEnabled) return null;
+    return DirectPerception.setAccelerationEnabled(enabled);
+  }
+
   public async initialize(modelPath?: string): Promise<void> {
     if (!DirectPerception) {
       console.warn('[DirectOnDeviceDetector] DirectPerception native module is not registered.');
@@ -62,6 +72,9 @@ export class DirectOnDeviceDetector implements IFaceDetector {
   public async detectFacesDetailed(frame: RawFrame): Promise<{
     results: FaceDetectionResult[];
     timings?: DetailedPerceptionTimings;
+    captureTimestampMs?: number;
+    frameWidth?: number;
+    frameHeight?: number;
   }> {
     if (!this.isInitialized) {
       await this.initialize();
@@ -82,6 +95,7 @@ export class DirectOnDeviceDetector implements IFaceDetector {
 
     const clientEnd = performance.now();
     const clientTotalMs = Math.round(clientEnd - clientStart);
+    const capturedAtMs = Number(nativeRes.captureTimestamp ?? captureTimestamp);
 
     const faces: FaceDetectionResult[] = (nativeRes.faces || []).map((f: any) => {
       let mappedLandmarks = undefined;
@@ -106,7 +120,7 @@ export class DirectOnDeviceDetector implements IFaceDetector {
         landmarks: mappedLandmarks,
         latencyMs: Math.round(nativeRes.inferenceLatencyMs || 0),
         frameId: frame.frameId,
-        captureTimestampMs: captureTimestamp,
+        captureTimestampMs: capturedAtMs,
         resultTimestampMs: Date.now(),
         embedding: f.embedding ? new Float32Array(f.embedding) : undefined,
         embeddingBase64: f.embeddingBase64 || undefined,
@@ -129,6 +143,8 @@ export class DirectOnDeviceDetector implements IFaceDetector {
       yunetInferenceMs: inferMs,
       postprocessMs: Math.round(nativeTimings.postprocessMs || 0),
       embeddingMs: Math.round(nativeTimings.embeddingMs || 0),
+      yunetProvider: nativeTimings.yunetProvider || 'CPU',
+      edgeFaceProvider: nativeTimings.edgeFaceProvider || 'CPU',
       frameConversionMs: 0,       // ZERO: No file-to-Blob conversion
       networkRoundtripMs: 0,      // ZERO: No HTTP network transit
       networkTransportMs: 0,      // ZERO: In-process direct memory
@@ -145,10 +161,23 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     };
 
     this.lastTimings = timings;
-    return { results: faces, timings };
+    return {
+      results: faces,
+      timings,
+      captureTimestampMs: capturedAtMs,
+      frameWidth: nativeRes.frameWidth,
+      frameHeight: nativeRes.frameHeight,
+    };
   }
 
   public async dispose(): Promise<void> {
     this.isInitialized = false;
+    await this.releaseCachedFrameBitmap();
+  }
+
+  public async releaseCachedFrameBitmap(): Promise<void> {
+    if (typeof DirectPerception?.releaseCachedFrameBitmap === 'function') {
+      await DirectPerception.releaseCachedFrameBitmap();
+    }
   }
 }

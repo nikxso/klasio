@@ -42,16 +42,84 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
     private var recognizerSession: OrtSession? = null
+    private var ortSessionOptions: OrtSession.SessionOptions? = null
+    private var recognizerSessionOptions: OrtSession.SessionOptions? = null
     private var currentModelName: String = "YuNet"
     private var currentRecognizerName: String = "EdgeFace-XS"
+    @Volatile private var accelerationRequested = false
+    @Volatile private var yunetProvider = "CPU"
+    @Volatile private var edgeFaceProvider = "CPU"
+    @Volatile private var yunetAccelerationChecked = false
+    @Volatile private var edgeFaceAccelerationChecked = false
+    @Volatile private var yunetAccelerationAllowed: Boolean? = null
+    @Volatile private var edgeFaceAccelerationAllowed: Boolean? = null
+    @Volatile private var yunetSessionAccelerationMode: Boolean? = null
+    @Volatile private var edgeFaceSessionAccelerationMode: Boolean? = null
     @Volatile private var batchEmbeddingVerified = false
     @Volatile private var batchEmbeddingDisabled = false
-    @Volatile private var latestFrameBitmap: Bitmap? = null
-    @Volatile private var latestFrameCapturedAtMs: Long = 0
-    @Volatile private var latestFrameMirroredForEnrollment: Boolean = false
+    private class CachedCameraFrame(
+        val bitmap: Bitmap,
+        val capturedAtMs: Long,
+        val mirrored: Boolean,
+        var readers: Int = 0,
+        var retired: Boolean = false
+    )
+    private var latestCameraFrame: CachedCameraFrame? = null
+    private val frameBitmapLock = Any()
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     override fun getName(): String = MODULE_NAME
+
+    private fun retireFrameLocked(frame: CachedCameraFrame?) {
+        if (frame == null) return
+        frame.retired = true
+        if (frame.readers == 0 && !frame.bitmap.isRecycled) frame.bitmap.recycle()
+    }
+
+    // A lease is the only way native work may read a cached source bitmap. Replaced
+    // frames are retired immediately but recycled only after the last lease closes.
+    private fun installAndAcquireFrame(bitmap: Bitmap, capturedAtMs: Long, mirrored: Boolean): CachedCameraFrame {
+        synchronized(frameBitmapLock) {
+            val previous = latestCameraFrame
+            val installed = CachedCameraFrame(bitmap, capturedAtMs, mirrored, readers = 1)
+            latestCameraFrame = installed
+            if (previous?.bitmap !== bitmap) retireFrameLocked(previous)
+            return installed
+        }
+    }
+
+    private fun acquireLatestFrame(expectedCapturedAtMs: Long? = null): CachedCameraFrame? = synchronized(frameBitmapLock) {
+        val frame = latestCameraFrame ?: return@synchronized null
+        if (frame.bitmap.isRecycled || (expectedCapturedAtMs != null && frame.capturedAtMs != expectedCapturedAtMs)) {
+            return@synchronized null
+        }
+        frame.readers += 1
+        frame
+    }
+
+    private fun releaseFrame(frame: CachedCameraFrame) {
+        synchronized(frameBitmapLock) {
+            check(frame.readers > 0) { "Cached camera frame lease released more than once" }
+            frame.readers -= 1
+            if (frame.retired && frame.readers == 0 && !frame.bitmap.isRecycled) frame.bitmap.recycle()
+        }
+    }
+
+    private fun clearLatestFrameBitmap() {
+        synchronized(frameBitmapLock) {
+            val previous = latestCameraFrame
+            latestCameraFrame = null
+            retireFrameLocked(previous)
+        }
+    }
+
+    @ReactMethod
+    fun releaseCachedFrameBitmap(promise: Promise) {
+        scope.launch {
+            clearLatestFrameBitmap()
+            promise.resolve(true)
+        }
+    }
 
     private fun getModelFile(modelFileName: String): File {
         // Priority 1: Check /data/local/tmp/atten_lab/models/
@@ -83,26 +151,165 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         return localFile
     }
 
+    private fun createSessionOptions(accelerated: Boolean): OrtSession.SessionOptions =
+        OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(4)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            if (accelerated) addXnnpack(emptyMap())
+        }
+
+    private fun closeYunetSession() {
+        ortSession?.close()
+        ortSession = null
+        ortSessionOptions?.close()
+        ortSessionOptions = null
+    }
+
+    private fun closeEdgeFaceSession() {
+        recognizerSession?.close()
+        recognizerSession = null
+        recognizerSessionOptions?.close()
+        recognizerSessionOptions = null
+    }
+
+    private fun fixedTestInput(size: Int): FloatBuffer = FloatBuffer.allocate(size).apply {
+        for (index in 0 until size) {
+            val value = ((index * 37) % 251) / 250f
+            put((value * 2f) - 1f)
+        }
+        rewind()
+    }
+
+    private fun runEdgeFaceParityVector(session: OrtSession): FloatArray {
+        val tensor = OnnxTensor.createTensor(
+            ortEnv,
+            fixedTestInput(3 * 112 * 112),
+            longArrayOf(1, 3, 112, 112),
+        )
+        val outputs = session.run(mapOf(session.inputNames.iterator().next() to tensor))
+        return try {
+            val output = outputs.get(0) as OnnxTensor
+            val values = FloatArray(output.floatBuffer.capacity())
+            output.floatBuffer.rewind()
+            output.floatBuffer.get(values)
+            normalizeEmbedding(values)
+        } finally {
+            outputs.close()
+            tensor.close()
+        }
+    }
+
+    private fun compareEdgeFaceParity(cpu: OrtSession, accelerated: OrtSession): Float =
+        cosineSimilarity(runEdgeFaceParityVector(cpu), runEdgeFaceParityVector(accelerated))
+
+    private data class YuNetTopDetection(val box: FloatArray, val score: Float)
+
+    private fun runYuNetTopDetection(session: OrtSession): YuNetTopDetection {
+        val tensor = OnnxTensor.createTensor(
+            ortEnv,
+            fixedTestInput(3 * 640 * 640),
+            longArrayOf(1, 3, 640, 640),
+        )
+        val outputs = session.run(mapOf("input" to tensor))
+        try {
+            var best: YuNetTopDetection? = null
+            for (stride in intArrayOf(8, 16, 32)) {
+                val clsTensor = outputs.get("cls_$stride").get() as OnnxTensor
+                val objTensor = outputs.get("obj_$stride").get() as OnnxTensor
+                val bboxTensor = outputs.get("bbox_$stride").get() as OnnxTensor
+                val cls = clsTensor.floatBuffer
+                val obj = objTensor.floatBuffer
+                val bbox = bboxTensor.floatBuffer
+                val gridW = 640 / stride
+                for (index in 0 until cls.capacity()) {
+                    val score = sqrt(max(0.0, (cls.get(index) * obj.get(index)).toDouble())).toFloat()
+                    if (best == null || score > best!!.score) {
+                        val col = (index % gridW).toFloat()
+                        val row = (index / gridW).toFloat()
+                        val centerX = (col + bbox.get(index * 4)) * stride
+                        val centerY = (row + bbox.get(index * 4 + 1)) * stride
+                        val width = exp(bbox.get(index * 4 + 2).toDouble()).toFloat() * stride
+                        val height = exp(bbox.get(index * 4 + 3).toDouble()).toFloat() * stride
+                        best = YuNetTopDetection(floatArrayOf(centerX - width / 2f, centerY - height / 2f, width, height), score)
+                    }
+                }
+            }
+            return best ?: throw IllegalStateException("YuNet parity input produced no output boxes")
+        } finally {
+            outputs.close()
+            tensor.close()
+        }
+    }
+
+    private fun compareYunetParity(cpu: OrtSession, accelerated: OrtSession): Pair<Float, Float> {
+        val cpuTop = runYuNetTopDetection(cpu)
+        val acceleratedTop = runYuNetTopDetection(accelerated)
+        val left = max(cpuTop.box[0], acceleratedTop.box[0])
+        val top = max(cpuTop.box[1], acceleratedTop.box[1])
+        val right = min(cpuTop.box[0] + cpuTop.box[2], acceleratedTop.box[0] + acceleratedTop.box[2])
+        val bottom = min(cpuTop.box[1] + cpuTop.box[3], acceleratedTop.box[1] + acceleratedTop.box[3])
+        val intersection = max(0f, right - left) * max(0f, bottom - top)
+        val union = cpuTop.box[2] * cpuTop.box[3] + acceleratedTop.box[2] * acceleratedTop.box[3] - intersection
+        val iou = if (union > 0f) intersection / union else 0f
+        return Pair(iou, kotlin.math.abs(cpuTop.score - acceleratedTop.score))
+    }
+
     private fun ensureOrtInitialized(modelName: String = "YuNet") {
         if (ortEnv == null) {
             ortEnv = OrtEnvironment.getEnvironment()
         }
 
-        if (ortSession == null || currentModelName != modelName) {
+        if (ortSession == null || currentModelName != modelName || yunetSessionAccelerationMode != accelerationRequested) {
             val fileName = "yunet_2023mar.onnx"
             val modelFile = getModelFile(fileName)
             if (!modelFile.exists()) {
                 throw IllegalStateException("Model file not found: ${modelFile.absolutePath}")
             }
 
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(4)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            closeYunetSession()
+            val cpuOptions = createSessionOptions(accelerated = false)
+            val cpuSession = ortEnv!!.createSession(modelFile.absolutePath, cpuOptions)
+            var selectedSession = cpuSession
+            var selectedOptions = cpuOptions
+            yunetProvider = "CPU"
+            if (accelerationRequested) {
+                var acceleratedOptions: OrtSession.SessionOptions? = null
+                var acceleratedSession: OrtSession? = null
+                try {
+                    acceleratedOptions = createSessionOptions(accelerated = true)
+                    acceleratedSession = ortEnv!!.createSession(modelFile.absolutePath, acceleratedOptions)
+                    if (!yunetAccelerationChecked) {
+                        yunetAccelerationChecked = true
+                        val parity = compareYunetParity(cpuSession, acceleratedSession)
+                        yunetAccelerationAllowed = parity.first >= 0.9f && parity.second < 0.05f
+                        Log.i(TAG, "YuNet XNNPACK parity: topBoxIoU=${parity.first}, topScoreDelta=${parity.second}")
+                        if (yunetAccelerationAllowed != true) {
+                            Log.w(TAG, "YuNet XNNPACK disabled: parity failed (IoU >= 0.9 and score delta < 0.05 required)")
+                        }
+                    }
+                    if (yunetAccelerationAllowed == true) {
+                        cpuSession.close()
+                        cpuOptions.close()
+                        selectedSession = acceleratedSession!!
+                        selectedOptions = acceleratedOptions!!
+                        yunetProvider = "XNNPACK"
+                    } else {
+                        acceleratedSession.close()
+                        acceleratedOptions.close()
+                    }
+                } catch (error: Exception) {
+                    yunetAccelerationChecked = true
+                    yunetAccelerationAllowed = false
+                    acceleratedSession?.close()
+                    acceleratedOptions?.close()
+                    Log.w(TAG, "YuNet XNNPACK unavailable; using CPU: ${error.message}")
+                }
             }
-            ortSession?.close()
-            ortSession = ortEnv!!.createSession(modelFile.absolutePath, opts)
+            ortSession = selectedSession
+            ortSessionOptions = selectedOptions
+            yunetSessionAccelerationMode = accelerationRequested
             currentModelName = modelName
-            Log.i(TAG, "Loaded ONNX model '$modelName' from ${modelFile.absolutePath}")
+            Log.i(TAG, "Loaded ONNX model '$modelName' using $yunetProvider from ${modelFile.absolutePath}")
         }
     }
 
@@ -111,21 +318,57 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
             ortEnv = OrtEnvironment.getEnvironment()
         }
 
-        if (recognizerSession == null || currentRecognizerName != modelName) {
+        if (recognizerSession == null || currentRecognizerName != modelName || edgeFaceSessionAccelerationMode != accelerationRequested) {
             val fileName = "edgeface_xs.onnx"
             val modelFile = getModelFile(fileName)
             if (!modelFile.exists()) {
                 throw IllegalStateException("Recognizer model file not found: ${modelFile.absolutePath}")
             }
 
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(4)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            closeEdgeFaceSession()
+            val cpuOptions = createSessionOptions(accelerated = false)
+            val cpuSession = ortEnv!!.createSession(modelFile.absolutePath, cpuOptions)
+            var selectedSession = cpuSession
+            var selectedOptions = cpuOptions
+            edgeFaceProvider = "CPU"
+            if (accelerationRequested) {
+                var acceleratedOptions: OrtSession.SessionOptions? = null
+                var acceleratedSession: OrtSession? = null
+                try {
+                    acceleratedOptions = createSessionOptions(accelerated = true)
+                    acceleratedSession = ortEnv!!.createSession(modelFile.absolutePath, acceleratedOptions)
+                    if (!edgeFaceAccelerationChecked) {
+                        edgeFaceAccelerationChecked = true
+                        val similarity = compareEdgeFaceParity(cpuSession, acceleratedSession)
+                        edgeFaceAccelerationAllowed = similarity >= 0.99f
+                        Log.i(TAG, "EdgeFace XNNPACK startup parity cosine=$similarity")
+                        if (edgeFaceAccelerationAllowed != true) {
+                            Log.w(TAG, "EdgeFace XNNPACK disabled: parity cosine $similarity is below 0.99")
+                        }
+                    }
+                    if (edgeFaceAccelerationAllowed == true) {
+                        cpuSession.close()
+                        cpuOptions.close()
+                        selectedSession = acceleratedSession!!
+                        selectedOptions = acceleratedOptions!!
+                        edgeFaceProvider = "XNNPACK"
+                    } else {
+                        acceleratedSession.close()
+                        acceleratedOptions.close()
+                    }
+                } catch (error: Exception) {
+                    edgeFaceAccelerationChecked = true
+                    edgeFaceAccelerationAllowed = false
+                    acceleratedSession?.close()
+                    acceleratedOptions?.close()
+                    Log.w(TAG, "EdgeFace XNNPACK unavailable; using CPU: ${error.message}")
+                }
             }
-            recognizerSession?.close()
-            recognizerSession = ortEnv!!.createSession(modelFile.absolutePath, opts)
+            recognizerSession = selectedSession
+            recognizerSessionOptions = selectedOptions
+            edgeFaceSessionAccelerationMode = accelerationRequested
             currentRecognizerName = modelName
-            Log.i(TAG, "Loaded ONNX recognizer '$modelName' from ${modelFile.absolutePath}")
+            Log.i(TAG, "Loaded ONNX recognizer '$modelName' using $edgeFaceProvider from ${modelFile.absolutePath}")
 
             // Verify output tensor produces valid 512-D embedding
             try {
@@ -172,6 +415,19 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                 promise.reject("INIT_RECOGNIZER_ERROR", "Failed to initialize recognizer: ${e.message}", e)
             }
         }
+    }
+
+    @ReactMethod
+    fun setAccelerationEnabled(enabled: Boolean, promise: Promise) {
+        // Defer session switching until the next inference call so an in-flight
+        // run never has its OrtSession closed from another coroutine.
+        accelerationRequested = enabled
+        promise.resolve(Arguments.createMap().apply {
+            putBoolean("enabled", enabled)
+            putString("yunetProvider", yunetProvider)
+            putString("edgeFaceProvider", edgeFaceProvider)
+            putString("status", "pending next inference")
+        })
     }
 
     private suspend fun grabBitmapFromCamera(viewTag: Int): Pair<Bitmap, Long> {
@@ -411,7 +667,10 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         input.rewind()
         val tensor = OnnxTensor.createTensor(ortEnv, input, longArrayOf(1, 3, size.toLong(), size.toLong()))
         val inputName = recognizerSession!!.inputNames.iterator().next()
+        val inferenceStart = System.nanoTime()
         val outputs = recognizerSession!!.run(mapOf(inputName to tensor))
+        val inferenceMs = (System.nanoTime() - inferenceStart) / 1_000_000
+        Log.i(TAG, "StageTiming provider=$edgeFaceProvider stage=edgeface_inference_ms=$inferenceMs batch=1")
         val output = outputs.get(0) as OnnxTensor
         val raw = FloatArray(output.floatBuffer.capacity())
         output.floatBuffer.get(raw)
@@ -438,7 +697,10 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
             ortEnv, input, longArrayOf(batch.toLong(), 3, size.toLong(), size.toLong())
         )
         val inputName = recognizerSession!!.inputNames.iterator().next()
+        val inferenceStart = System.nanoTime()
         val outputs = recognizerSession!!.run(mapOf(inputName to tensor))
+        val inferenceMs = (System.nanoTime() - inferenceStart) / 1_000_000
+        Log.i(TAG, "StageTiming provider=$edgeFaceProvider stage=edgeface_inference_ms=$inferenceMs batch=$batch")
         val output = outputs.get(0) as OnnxTensor
         val outputBuffer = output.floatBuffer
         val expectedSize = batch * BIOMETRIC_EMBEDDING_SIZE
@@ -467,41 +729,59 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
     fun embedFaces(viewTag: Int, faces: ReadableArray, promise: Promise) {
         scope.launch {
             val alignedBitmaps = mutableListOf<Bitmap>()
+            var sourceLease: CachedCameraFrame? = null
             try {
                 ensureRecognizerInitialized("EdgeFace-XS")
-                val source = latestFrameBitmap?.takeIf { !it.isRecycled }
-                    ?: grabBitmapFromCamera(viewTag).first.also {
-                        latestFrameBitmap = it
-                        latestFrameCapturedAtMs = System.currentTimeMillis()
-                        latestFrameMirroredForEnrollment = false
-                    }
-                val count = min(4, faces.size())
-                for (index in 0 until count) {
-                    val face = faces.getMap(index) ?: continue
-                    val boxMap = face.getMap("box") ?: continue
-                    val x = boxMap.getDouble("x").toFloat()
-                    val y = boxMap.getDouble("y").toFloat()
-                    val width = boxMap.getDouble("width").toFloat()
-                    val height = boxMap.getDouble("height").toFloat()
-                    val box = floatArrayOf(x * source.width, y * source.height, width * source.width, height * source.height)
-                    val landmarks = face.getMap("landmarks")
-                    val points = if (landmarks != null) {
-                        val names = arrayOf("rightEye", "leftEye", "noseTip", "rightMouth", "leftMouth")
-                        if (names.all { landmarks.hasKey(it) }) {
-                            FloatArray(10).also { values ->
-                                names.forEachIndexed { pointIndex, name ->
-                                    val point = landmarks.getMap(name)!!
-                                    values[pointIndex * 2] = point.getDouble("x").toFloat() * source.width
-                                    values[pointIndex * 2 + 1] = point.getDouble("y").toFloat() * source.height
-                                }
-                            }
-                        } else null
+                val expectedCaptureTimestampMs = if (faces.size() > 0) faces.getMap(0)?.let { firstFace ->
+                    if (firstFace.hasKey("expectedFrameCapturedAtMs")) {
+                        firstFace.getDouble("expectedFrameCapturedAtMs").toLong()
                     } else null
-                    val mirrorCrop = if (face.hasKey("mirrorSourceHorizontally")) {
-                        face.getBoolean("mirrorSourceHorizontally")
-                    } else latestFrameMirroredForEnrollment
-                    alignedBitmaps.add(createAlignedFaceBitmap(source, box, points, mirrorCrop))
+                } else null
+                sourceLease = acquireLatestFrame(expectedCaptureTimestampMs)
+                if (expectedCaptureTimestampMs != null && sourceLease == null) {
+                    val cachedAt = synchronized(frameBitmapLock) { latestCameraFrame?.capturedAtMs ?: 0L }
+                    throw IllegalStateException(
+                        "Enrollment frame expired before embedding (expected=$expectedCaptureTimestampMs, cached=$cachedAt)"
+                    )
                 }
+                if (sourceLease == null) {
+                    if (expectedCaptureTimestampMs != null) throw IllegalStateException("Same-frame enrollment bitmap is unavailable")
+                    sourceLease = installAndAcquireFrame(grabBitmapFromCamera(viewTag).first, System.currentTimeMillis(), false)
+                }
+                val source = sourceLease!!.bitmap
+                val count = min(4, faces.size())
+                run {
+                    if (source.isRecycled) throw IllegalStateException("Cached camera bitmap was released before alignment")
+                    for (index in 0 until count) {
+                        val face = faces.getMap(index) ?: continue
+                        val boxMap = face.getMap("box") ?: continue
+                        val x = boxMap.getDouble("x").toFloat()
+                        val y = boxMap.getDouble("y").toFloat()
+                        val width = boxMap.getDouble("width").toFloat()
+                        val height = boxMap.getDouble("height").toFloat()
+                        val box = floatArrayOf(x * source.width, y * source.height, width * source.width, height * source.height)
+                        val landmarks = face.getMap("landmarks")
+                        val points = if (landmarks != null) {
+                            val names = arrayOf("rightEye", "leftEye", "noseTip", "rightMouth", "leftMouth")
+                            if (names.all { landmarks.hasKey(it) }) {
+                                FloatArray(10).also { values ->
+                                    names.forEachIndexed { pointIndex, name ->
+                                        val point = landmarks.getMap(name)!!
+                                        values[pointIndex * 2] = point.getDouble("x").toFloat() * source.width
+                                        values[pointIndex * 2 + 1] = point.getDouble("y").toFloat() * source.height
+                                    }
+                                }
+                            } else null
+                        } else null
+                        val mirrorCrop = if (face.hasKey("mirrorSourceHorizontally")) {
+                            face.getBoolean("mirrorSourceHorizontally")
+                        } else sourceLease!!.mirrored
+                        alignedBitmaps.add(createAlignedFaceBitmap(source, box, points, mirrorCrop))
+                    }
+                }
+                // Crops now own the pixels needed by inference, so release the full frame.
+                releaseFrame(sourceLease!!)
+                sourceLease = null
                 if (alignedBitmaps.isEmpty()) {
                     promise.resolve(Arguments.createArray())
                     return@launch
@@ -542,6 +822,7 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                 Log.e(TAG, "embedFaces failed", error)
                 promise.reject("BATCH_EMBEDDING_FAILED", error.message, error)
             } finally {
+                sourceLease?.let { releaseFrame(it) }
                 alignedBitmaps.forEach { if (!it.isRecycled) it.recycle() }
             }
         }
@@ -549,15 +830,14 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
 
     @ReactMethod
     fun computeEmbedding(viewTag: Int, boxMap: ReadableMap, landmarksMap: ReadableMap?, promise: Promise) {
-        val targetDim = 640
         scope.launch {
+            var sourceLease: CachedCameraFrame? = null
             try {
                 ensureRecognizerInitialized("EdgeFace-XS")
-                val cachedBitmap = latestFrameBitmap?.takeIf { !it.isRecycled }
-                val rawBitmap = cachedBitmap ?: grabBitmapFromCamera(viewTag).first.also {
-                    latestFrameBitmap = it
-                    latestFrameCapturedAtMs = System.currentTimeMillis()
-                }
+                sourceLease = acquireLatestFrame() ?: installAndAcquireFrame(
+                    grabBitmapFromCamera(viewTag).first, System.currentTimeMillis(), false
+                )
+                val rawBitmap = sourceLease!!.bitmap
                 val origW = rawBitmap.width
                 val origH = rawBitmap.height
                 val normX = boxMap.getDouble("x").toFloat()
@@ -590,7 +870,7 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                     )
                 } else null
 
-                val emb = alignAndEmbedFace(rawBitmap, box, kps, latestFrameMirroredForEnrollment)
+                val emb = alignAndEmbedFace(rawBitmap, box, kps, sourceLease!!.mirrored)
 
                 val embArr = Arguments.createArray()
                 for (v in emb) embArr.pushDouble(v.toDouble())
@@ -605,6 +885,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
             } catch (e: Exception) {
                 Log.e(TAG, "computeEmbedding failed", e)
                 promise.reject("EMBEDDING_FAILED", e.message, e)
+            } finally {
+                sourceLease?.let { releaseFrame(it) }
             }
         }
     }
@@ -621,6 +903,7 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         val targetDim = 640
 
         scope.launch {
+            var sourceLease: CachedCameraFrame? = null
             try {
                 ensureOrtInitialized("YuNet")
                 if (computeEmbeddings) {
@@ -633,10 +916,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
 
                 // Stage 1: IN-MEMORY FRAME ACQUISITION (ZERO DISK, ZERO JPEG)
                 val (capturedBitmap, grabMs) = grabBitmapFromCamera(viewTag)
-                val rawBitmap = capturedBitmap
-                latestFrameBitmap = rawBitmap
-                latestFrameCapturedAtMs = captureTimestampMs
-                latestFrameMirroredForEnrollment = mirrorInputHorizontally
+                sourceLease = installAndAcquireFrame(capturedBitmap, captureTimestampMs, mirrorInputHorizontally)
+                val rawBitmap = sourceLease!!.bitmap
 
                 // Stage 2: IN-MEMORY PREPROCESSING
                 val preStart = System.nanoTime()
@@ -685,6 +966,7 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                 val inferStart = System.nanoTime()
                 val outputs = ortSession!!.run(mapOf("input" to tensor))
                 val inferMs = (System.nanoTime() - inferStart) / 1_000_000
+                Log.i(TAG, "StageTiming provider=$yunetProvider stage=yunet_inference_ms=$inferMs")
 
                 // Stage 4: IN-MEMORY POSTPROCESSING & STRIDE DECODING
                 val postStart = System.nanoTime()
@@ -824,6 +1106,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                     putDouble("onnxInferenceMs", inferMs.toDouble())
                     putDouble("postprocessMs", postprocMs.toDouble())
                     putDouble("totalEndToEndMs", totalE2EMs.toDouble())
+                    putString("yunetProvider", yunetProvider)
+                    putString("edgeFaceProvider", edgeFaceProvider)
                 }
 
                 val result = Arguments.createMap().apply {
@@ -832,6 +1116,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                     putString("recognizer", if (computeEmbeddings && recognizerSession != null) currentRecognizerName else "None")
                     putString("modelVersion", "2023mar-ort-inmem")
                     putDouble("captureTimestamp", captureTimestampMs.toDouble())
+                    putInt("frameWidth", origW)
+                    putInt("frameHeight", origH)
                     putInt("facesCount", keep.size)
                     putArray("faces", facesArray)
                     putMap("timings", timingsMap)
@@ -849,6 +1135,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
             } catch (e: Exception) {
                 Log.e(TAG, "Direct in-memory detection error", e)
                 promise.reject("DETECTION_FAILED", e.message, e)
+            } finally {
+                sourceLease?.let { releaseFrame(it) }
             }
         }
     }

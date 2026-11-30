@@ -33,6 +33,11 @@ import type {
 import { FaceQualityGate } from '../quality/FaceQualityGate.ts';
 import { EDGEFACE_XS_MANIFEST } from '../recognizers/EdgeFaceEmbedder.ts';
 
+export const ENROLLMENT_POSE_ANGLE_LIMITS = {
+  slightLeft: { yawMinDegrees: -20, yawMaxDegrees: -6, pitchMinDegrees: -15, pitchMaxDegrees: 15 },
+  slightRight: { yawMinDegrees: 6, yawMaxDegrees: 20, pitchMinDegrees: -15, pitchMaxDegrees: 15 },
+} as const;
+
 export interface EnrollmentControllerConfig {
   targetSamples?: number;
   stabilizationRequiredMs?: number;
@@ -62,6 +67,8 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
 
   private lastCentroid: Centroid | null = null;
   private stableStartMs: number | null = null;
+  private expiredFrameRetryCount = 0;
+  private readonly consistencyRejectionsByStep = new Map<EnrollmentSampleStep, number>();
 
   constructor(
     embedder: any,
@@ -93,6 +100,14 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
     };
   }
 
+  public get sameFrameRetryCount(): number {
+    return this.expiredFrameRetryCount;
+  }
+
+  public getConsistencyRejectionCount(step: EnrollmentSampleStep): number {
+    return this.consistencyRejectionsByStep.get(step) ?? 0;
+  }
+
   /**
    * Initializes a fresh enrollment session bound to a known student identity.
    */
@@ -108,6 +123,8 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
     this.completedProfile = null;
     this.lastCentroid = null;
     this.stableStartMs = null;
+    this.expiredFrameRetryCount = 0;
+    this.consistencyRejectionsByStep.clear();
 
     this._state = {
       studentContext: { ...context },
@@ -204,29 +221,35 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
         return 'LOOK_AT_CAMERA';
       }
     } else if (this.config.enforcePoseAngles && this._state.currentStep === 'SLIGHT_LEFT') {
-      if (quality.metrics.yawDegrees > -4) {
+      const limits = ENROLLMENT_POSE_ANGLE_LIMITS.slightLeft;
+      if (quality.metrics.yawDegrees > limits.yawMaxDegrees) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
-        this._state.guidanceMessage = 'Turn your head slightly to your left';
+        this._state.guidanceMessage = 'Turn a little to the left';
         return 'TURN_SLIGHTLY';
       }
-      if (quality.metrics.yawDegrees < -35 || Math.abs(quality.metrics.pitchDegrees) > 15) {
+      if (quality.metrics.yawDegrees < limits.yawMinDegrees ||
+          quality.metrics.pitchDegrees < limits.pitchMinDegrees ||
+          quality.metrics.pitchDegrees > limits.pitchMaxDegrees) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
-        this._state.guidanceMessage = 'Turn back slightly towards center';
+        this._state.guidanceMessage = 'Turn a little back toward center';
         return 'TURN_SLIGHTLY';
       }
     } else if (this.config.enforcePoseAngles && this._state.currentStep === 'SLIGHT_RIGHT') {
-      if (quality.metrics.yawDegrees < 4) {
+      const limits = ENROLLMENT_POSE_ANGLE_LIMITS.slightRight;
+      if (quality.metrics.yawDegrees < limits.yawMinDegrees) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
-        this._state.guidanceMessage = 'Turn your head slightly to your right';
+        this._state.guidanceMessage = 'Turn a little to the right';
         return 'TURN_SLIGHTLY';
       }
-      if (quality.metrics.yawDegrees > 35 || Math.abs(quality.metrics.pitchDegrees) > 15) {
+      if (quality.metrics.yawDegrees > limits.yawMaxDegrees ||
+          quality.metrics.pitchDegrees < limits.pitchMinDegrees ||
+          quality.metrics.pitchDegrees > limits.pitchMaxDegrees) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
-        this._state.guidanceMessage = 'Turn back slightly towards center';
+        this._state.guidanceMessage = 'Turn a little back toward center';
         return 'TURN_SLIGHTLY';
       }
     }
@@ -277,6 +300,8 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
       landmarks: detection.landmarks,
       embedding: detection.embedding,
       embeddingBase64: detection.embeddingBase64,
+      cameraTag: frame.cameraTag,
+      requireSameFrame: frame.cameraTag != null,
     };
 
     let embedding: Float32Array;
@@ -287,6 +312,16 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
       embedding = result.embedding;
       embManifest = result.manifest;
     } catch (err: any) {
+      const errorMessage = String(err?.message || err || '');
+      if (/frame expired|same-frame enrollment bitmap is unavailable/i.test(errorMessage)) {
+        this.expiredFrameRetryCount += 1;
+        console.warn(`[FaceEnrollment] Cached detection frame expired; skipping tick and retrying (count=${this.expiredFrameRetryCount}).`);
+        this.resetStabilization();
+        this._state.guidance = 'HOLD_STILL';
+        this._state.guidanceMessage = 'Frame changed while capturing. Hold still; retrying this pose.';
+        this._state.failureReason = undefined;
+        return 'HOLD_STILL';
+      }
       return this.failValidation(`Embedding extraction failed: ${err?.message || err}`);
     }
 
@@ -324,15 +359,29 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
       return this.failValidation(`Embedding vector is not unit L2 normalized (||v|| = ${norm.toFixed(4)})`);
     }
 
-    // 7. Intra-Student Pairwise Consistency Check
-    if (this._state.samplesCaptured.length > 0) {
-      const baseVec = this._state.samplesCaptured[0].embedding;
-      const simWithBase = this.cosineSimilarity(embedding, baseVec);
-      if (simWithBase < this.config.minPairwiseConsistency) {
-        return this.failValidation(
-          `Intra-student consistency verification failed: similarity ${simWithBase.toFixed(3)} is below required ${this.config.minPairwiseConsistency.toFixed(2)}`
-        );
-      }
+    // 7. All-pairs intra-student consistency check. Reject only this attempted
+    // pose so incompatible samples never reach the server as one enrollment set.
+    const candidateStep = this._state.currentStep;
+    const candidateSampleIndex = this._state.samplesCaptured.length + 1;
+    const consistencyResults = this._state.samplesCaptured.map((acceptedSample, acceptedIndex) => {
+      const similarity = this.cosineSimilarity(embedding, acceptedSample.embedding);
+      console.log(
+        `[FaceEnrollmentConsistency] step=${candidateStep} sampleIndex=${candidateSampleIndex} acceptedSampleIndex=${acceptedIndex + 1} acceptedStep=${acceptedSample.step} cosine=${similarity.toFixed(4)} threshold=${this.config.minPairwiseConsistency.toFixed(2)}`
+      );
+      return { acceptedIndex, similarity };
+    });
+    const rejectedPair = consistencyResults.find(({ similarity }) => similarity < this.config.minPairwiseConsistency);
+    if (rejectedPair) {
+      const rejectionCount = (this.consistencyRejectionsByStep.get(candidateStep) ?? 0) + 1;
+      this.consistencyRejectionsByStep.set(candidateStep, rejectionCount);
+      const reason = `Pairwise consistency with sample ${rejectedPair.acceptedIndex + 1} was ${rejectedPair.similarity.toFixed(3)}, below ${this.config.minPairwiseConsistency.toFixed(2)}`;
+      this.resetStabilization();
+      this._state.guidance = 'VALIDATION_FAILED';
+      this._state.guidanceMessage = rejectionCount >= 3
+        ? `${reason}. Turn less, move closer, find better light, and hold steady before retaking this pose.`
+        : `${reason}. Turn slightly less, hold still, and retake this pose.`;
+      this._state.failureReason = reason;
+      return 'VALIDATION_FAILED';
     }
 
     // 8. Record Accepted Sample
@@ -343,6 +392,8 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
       capturedAtMs: timestampMs,
     };
     this._state.samplesCaptured.push(sampleResult);
+    this.consistencyRejectionsByStep.set(candidateStep, 0);
+    this._state.failureReason = undefined;
     this.resetStabilization();
 
     // Check completion condition

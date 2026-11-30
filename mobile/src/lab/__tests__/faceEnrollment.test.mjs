@@ -27,7 +27,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GuidedFaceEnrollmentController } from '../adapters/enrollment/GuidedFaceEnrollmentController.ts';
+import {
+  ENROLLMENT_POSE_ANGLE_LIMITS,
+  GuidedFaceEnrollmentController,
+} from '../adapters/enrollment/GuidedFaceEnrollmentController.ts';
 import { EdgeFaceEmbedder, EDGEFACE_XS_MANIFEST } from '../adapters/recognizers/EdgeFaceEmbedder.ts';
 import { SessionScopedFaceGallery } from '../adapters/gallery/SessionScopedGallery.ts';
 
@@ -558,5 +561,196 @@ test('Step H: Guided Face Enrollment & Biometric Validation Test Suite', async (
         return true;
       }
     );
+  });
+
+  await t.test('[21] Expired same-frame embedding skips the tick and retries without rejecting the pose', async () => {
+    let calls = 0;
+    const retryingEmbedder = {
+      modelName: 'EdgeFace-XS',
+      manifest: EDGEFACE_XS_MANIFEST,
+      embeddingDimension: 512,
+      async embed() {
+        calls += 1;
+        if (calls === 1) throw new Error('Enrollment frame expired before embedding');
+        return {
+          embedding: createSyntheticUnitVector(10),
+          rawDimension: 512,
+          isNormalized: true,
+          manifest: this.manifest,
+        };
+      },
+    };
+    const controller = new GuidedFaceEnrollmentController(retryingEmbedder, {
+      targetSamples: 1,
+      stabilizationRequiredMs: 100,
+    });
+    controller.startSession(validContext);
+    const frame = { ...createMockFrame(1000), cameraTag: 42 };
+    const detection = createMockDetection();
+
+    assert.equal(await controller.processFrame(frame, [detection], 1000), 'HOLD_STILL');
+    assert.equal(await controller.processFrame(frame, [detection], 1100), 'HOLD_STILL');
+    assert.equal(controller.state.samplesCaptured.length, 0);
+    assert.equal(controller.state.failureReason, undefined);
+    assert.equal(controller.sameFrameRetryCount, 1);
+    assert.match(controller.state.guidanceMessage, /retrying this pose/i);
+
+    assert.equal(await controller.processFrame(frame, [detection], 1200), 'HOLD_STILL');
+    assert.equal(await controller.processFrame(frame, [detection], 1300), 'COMPLETED');
+    assert.equal(controller.state.samplesCaptured.length, 1);
+    assert.equal(controller.sameFrameRetryCount, 1);
+  });
+
+  await t.test('[22] Pairwise enrollment gate rejects opposite poses that only match the frontal seed', async () => {
+    const frontal = new Float32Array(512);
+    const left = new Float32Array(512);
+    const right = new Float32Array(512);
+    frontal[0] = 1;
+    left[0] = right[0] = 0.7;
+    left[1] = Math.sqrt(1 - 0.7 ** 2);
+    right[1] = -Math.sqrt(1 - 0.7 ** 2);
+    assert.ok(left[0] > 0.60 && right[0] > 0.60);
+    assert.ok(left[0] * right[0] + left[1] * right[1] < 0.60);
+
+    const vectors = [frontal, left, right];
+    let call = 0;
+    const poseEmbedder = {
+      modelName: 'EdgeFace-XS',
+      manifest: EDGEFACE_XS_MANIFEST,
+      embeddingDimension: 512,
+      async embed() {
+        return {
+          embedding: vectors[call++],
+          rawDimension: 512,
+          isNormalized: true,
+          manifest: this.manifest,
+        };
+      },
+    };
+    const controller = new GuidedFaceEnrollmentController(poseEmbedder, {
+      targetSamples: 3,
+      minPairwiseConsistency: 0.60,
+      stabilizationRequiredMs: 100,
+    });
+    controller.startSession(validContext);
+    const frame = createMockFrame(1000);
+    const detection = createMockDetection();
+
+    await controller.processFrame(frame, [detection], 1000);
+    assert.equal(await controller.processFrame(frame, [detection], 1100), 'SAMPLE_ACCEPTED');
+    await controller.processFrame(frame, [detection], 1200);
+    assert.equal(await controller.processFrame(frame, [detection], 1300), 'SAMPLE_ACCEPTED');
+    await controller.processFrame(frame, [detection], 1400);
+    assert.equal(await controller.processFrame(frame, [detection], 1500), 'VALIDATION_FAILED');
+    assert.equal(controller.state.samplesCaptured.length, 2);
+    assert.equal(controller.state.currentStep, 'SLIGHT_RIGHT');
+    assert.match(controller.state.guidanceMessage, /Turn slightly less, hold still, and retake this pose/);
+  });
+
+  await t.test('[23] Controller passes portrait source dimensions to its quality gate', async () => {
+    const controller = new GuidedFaceEnrollmentController(new MockEmbedder(), {
+      targetSamples: 1,
+      stabilizationRequiredMs: 100,
+    });
+    controller.startSession(validContext);
+    const observedDimensions = [];
+    const evaluate = controller.qualityGate.evaluate.bind(controller.qualityGate);
+    controller.qualityGate.evaluate = (...args) => {
+      observedDimensions.push(args.slice(5, 7));
+      return evaluate(...args);
+    };
+
+    const frame = { ...createMockFrame(1000), width: 480, height: 960 };
+    const detection = createMockDetection();
+    await controller.processFrame(frame, [detection], 1000);
+    await controller.processFrame(frame, [detection], 1100);
+    assert.deepEqual(observedDimensions.at(-1), [480, 960]);
+  });
+
+  await t.test('[24] Third consecutive consistency rejection gives concrete guidance and logs pair scores', async () => {
+    const frontal = new Float32Array(512);
+    const incompatible = new Float32Array(512);
+    frontal[0] = 1;
+    incompatible[1] = 1;
+    const vectors = [frontal, incompatible, incompatible, incompatible];
+    let call = 0;
+    const poseEmbedder = {
+      modelName: 'EdgeFace-XS',
+      manifest: EDGEFACE_XS_MANIFEST,
+      embeddingDimension: 512,
+      async embed() {
+        return { embedding: vectors[call++], rawDimension: 512, isNormalized: true, manifest: this.manifest };
+      },
+    };
+    const controller = new GuidedFaceEnrollmentController(poseEmbedder, {
+      targetSamples: 3,
+      minPairwiseConsistency: 0.60,
+      stabilizationRequiredMs: 100,
+    });
+    const logged = [];
+    const originalLog = console.log;
+    console.log = (...args) => logged.push(args.join(' '));
+    try {
+      controller.startSession(validContext);
+      const frame = createMockFrame(1000);
+      const detection = createMockDetection();
+      await controller.processFrame(frame, [detection], 1000);
+      assert.equal(await controller.processFrame(frame, [detection], 1100), 'SAMPLE_ACCEPTED');
+
+      for (const [first, second] of [[1200, 1300], [1400, 1500], [1600, 1700]]) {
+        await controller.processFrame(frame, [detection], first);
+        assert.equal(await controller.processFrame(frame, [detection], second), 'VALIDATION_FAILED');
+      }
+    } finally {
+      console.log = originalLog;
+    }
+    assert.equal(controller.getConsistencyRejectionCount('SLIGHT_LEFT'), 3);
+    assert.match(controller.state.guidanceMessage, /turn less, move closer, find better light, and hold steady/i);
+    assert.equal(controller.state.samplesCaptured.length, 1);
+    assert.ok(logged.some((line) => line.includes('[FaceEnrollmentConsistency] step=SLIGHT_LEFT sampleIndex=2 acceptedSampleIndex=1 acceptedStep=FRONTAL cosine=0.0000 threshold=0.60')));
+  });
+
+  await t.test('[25] Slight pose angle boundaries are inclusive and reject values outside configured limits', async () => {
+    assert.deepEqual(ENROLLMENT_POSE_ANGLE_LIMITS, {
+      slightLeft: { yawMinDegrees: -20, yawMaxDegrees: -6, pitchMinDegrees: -15, pitchMaxDegrees: 15 },
+      slightRight: { yawMinDegrees: 6, yawMaxDegrees: 20, pitchMinDegrees: -15, pitchMaxDegrees: 15 },
+    });
+
+    async function evaluatePose(step, yawDegrees, pitchDegrees) {
+      const controller = new GuidedFaceEnrollmentController(new MockEmbedder(), {
+        steps: [step],
+        targetSamples: 1,
+        stabilizationRequiredMs: 100,
+        enforcePoseAngles: true,
+      });
+      controller.startSession(validContext);
+      controller.qualityGate.evaluate = () => ({
+        metrics: { yawDegrees, pitchDegrees, sharpnessState: 'GOOD' },
+      });
+      const guidance = await controller.processFrame(
+        createMockFrame(1000),
+        [createMockDetection()],
+        1000
+      );
+      return { guidance, message: controller.state.guidanceMessage };
+    }
+
+    for (const yaw of [-20, -6]) {
+      assert.equal((await evaluatePose('SLIGHT_LEFT', yaw, 0)).guidance, 'HOLD_STILL');
+    }
+    for (const yaw of [6, 20]) {
+      assert.equal((await evaluatePose('SLIGHT_RIGHT', yaw, 0)).guidance, 'HOLD_STILL');
+    }
+    for (const pitch of [-15, 15]) {
+      assert.equal((await evaluatePose('SLIGHT_LEFT', -10, pitch)).guidance, 'HOLD_STILL');
+      assert.equal((await evaluatePose('SLIGHT_RIGHT', 10, pitch)).guidance, 'HOLD_STILL');
+    }
+
+    assert.equal((await evaluatePose('SLIGHT_LEFT', -20.01, 0)).guidance, 'TURN_SLIGHTLY');
+    assert.equal((await evaluatePose('SLIGHT_LEFT', -5.99, 0)).message, 'Turn a little to the left');
+    assert.equal((await evaluatePose('SLIGHT_RIGHT', 5.99, 0)).message, 'Turn a little to the right');
+    assert.equal((await evaluatePose('SLIGHT_RIGHT', 20.01, 0)).guidance, 'TURN_SLIGHTLY');
+    assert.equal((await evaluatePose('SLIGHT_LEFT', -10, -15.01)).guidance, 'TURN_SLIGHTLY');
+    assert.equal((await evaluatePose('SLIGHT_RIGHT', 10, 15.01)).guidance, 'TURN_SLIGHTLY');
   });
 });
