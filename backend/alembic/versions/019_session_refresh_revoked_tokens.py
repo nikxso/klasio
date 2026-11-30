@@ -1,6 +1,6 @@
 """session_refresh_revoked_tokens
 
-Revision ID: 019_session_refresh_revoked_tokens
+Revision ID: 019_refresh_token_revocation
 Revises: 018_academic_timetable
 Create Date: 2026-11-28 17:35:00.000000+00:00
 
@@ -11,7 +11,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "019_session_refresh_revoked_tokens"
+revision: str = "019_refresh_token_revocation"
 down_revision: Union[str, None] = "018_academic_timetable"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
