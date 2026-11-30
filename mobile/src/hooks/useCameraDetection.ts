@@ -88,6 +88,14 @@ export interface CalibrationLogEntry {
   timestampIso: string;
   timestampMs: number;
   trackId: number;
+  cameraPosition: 'front' | 'back';
+  activeDetector: 'YuNet' | 'YuNet-InMemory';
+  embeddingOrientationMode: 'normal' | 'auto';
+  embeddingMirrored: boolean | null;
+  detectorConfidence: number;
+  faceWidth: number;
+  faceHeight: number;
+  qualityReason: string | null;
   qualityState: string;
   qualityScore: number;
   top1Score: number | null;
@@ -238,7 +246,7 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
   // Perception modules & state
   const [activeDetector, setActiveDetector] = useState<'YuNet' | 'YuNet-InMemory'>('YuNet-InMemory');
-  const [analysisPreference, setAnalysisPreference] = useState<'STANDARD_640' | 'LIGHTWEIGHT_320'>('STANDARD_640');
+  const [analysisPreference, setAnalysisPreference] = useState<'STANDARD_640' | 'LIGHTWEIGHT_320'>('LIGHTWEIGHT_320');
   const [detectedFaces, setDetectedFaces] = useState<DetectedFaceBox[]>([]);
   const [detectionLatencyMs, setDetectionLatencyMs] = useState<number>(0);
   const [detectionCadenceFps, setDetectionCadenceFps] = useState<number>(0);
@@ -387,18 +395,15 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
     async function initClassGallery() {
       try {
-        await embedderRef.current.initialize();
+        // Load native models and local gallery before doing network refreshes.
+        // Otherwise the first recognition waits for model initialization and
+        // a slow roster/gallery request even when usable cached data exists.
+        await Promise.all([
+          embedderRef.current.initialize(),
+          directDetector.initialize(),
+        ]);
         const assignmentId = sectionId || '';
         const token = SessionStore.getToken();
-
-        if (token && assignmentId) {
-          try {
-            await RosterRepository.syncAssignmentRoster(assignmentId, token);
-            await GallerySyncService.syncAssignmentGallery(assignmentId, token);
-          } catch (syncErr) {
-            console.warn('[GALLERY_SYNC] Sync warning, falling back to local SQLite:', syncErr);
-          }
-        }
 
         const sessionScope: AttendanceSessionScope = {
           attendanceSessionId: `sess_${assignmentId}_${Date.now()}`,
@@ -428,6 +433,32 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
           if (gallery.size > 0 && gallery.size > studentIds.length) {
             setTotalRosterCount(gallery.size);
           }
+        }
+
+        // Refresh in the background after recognition can use the local cache.
+        if (token && assignmentId) {
+          void (async () => {
+            try {
+              await Promise.all([
+                RosterRepository.syncAssignmentRoster(assignmentId, token),
+                GallerySyncService.syncAssignmentGallery(assignmentId, token),
+              ]);
+              const [freshRoster] = await Promise.all([
+                RosterRepository.getCachedRoster(assignmentId),
+              ]);
+              const freshGallery = await GallerySyncService.loadSessionScopedGallery(
+                sessionScope,
+                freshRoster.map((student) => student.studentUserId),
+                'EdgeFace-XS-v1'
+              );
+              if (!isCancelled) {
+                sessionGalleryRef.current = freshGallery;
+                setTotalRosterCount(freshRoster.length);
+              }
+            } catch (syncErr) {
+              console.warn('[GALLERY_SYNC] Background refresh warning:', syncErr);
+            }
+          })();
         }
       } catch (err) {
         console.warn('[GALLERY_INIT] Error initializing class gallery:', err);
@@ -606,6 +637,7 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
             // VisionCamera mirrors the front preview, which is also the orientation
             // used during existing front-camera enrollment. Mirror rear frames to match it.
             directDetector.setMirrorInputHorizontally(cameraPosition === 'back' && mirrorRearInputDebug);
+            directDetector.setInferenceSize(analysisPreference === 'LIGHTWEIGHT_320' ? 320 : 640);
 
             const rawFrame: RawFrame = {
               width: viewfinderLayout.width,
@@ -724,6 +756,14 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                       timestampIso: new Date(captureStartWall).toISOString(),
                       timestampMs: captureStartWall,
                       trackId: track.trackId,
+                      cameraPosition,
+                      activeDetector,
+                      embeddingOrientationMode,
+                      embeddingMirrored: null,
+                      detectorConfidence: track.confidence,
+                      faceWidth: track.boundingBox.width,
+                      faceHeight: track.boundingBox.height,
+                      qualityReason: quality.primaryReason ?? null,
                       qualityState: quality.state,
                       qualityScore: quality.score,
                       top1Score: null,
@@ -893,6 +933,14 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                       timestampIso: new Date(captureStartWall).toISOString(),
                       timestampMs: captureStartWall,
                       trackId: track.trackId,
+                      cameraPosition,
+                      activeDetector,
+                      embeddingOrientationMode,
+                      embeddingMirrored: winningMirror,
+                      detectorConfidence: track.confidence,
+                      faceWidth: track.boundingBox.width,
+                      faceHeight: track.boundingBox.height,
+                      qualityReason: quality.primaryReason ?? null,
                       qualityState: quality.state,
                       qualityScore: quality.score,
                       top1Score: match.similarityScore ?? null,
@@ -1054,6 +1102,14 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
       'timestamp_iso',
       'timestamp_ms',
       'track_id',
+      'camera_position',
+      'active_detector',
+      'embedding_orientation_mode',
+      'embedding_mirrored',
+      'detector_confidence',
+      'face_width_normalized',
+      'face_height_normalized',
+      'quality_reason',
       'quality_state',
       'quality_score',
       'top1_score',
@@ -1072,6 +1128,14 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
         e.timestampIso,
         e.timestampMs,
         e.trackId,
+        e.cameraPosition,
+        e.activeDetector,
+        e.embeddingOrientationMode,
+        e.embeddingMirrored === null ? '' : e.embeddingMirrored,
+        e.detectorConfidence.toFixed(4),
+        e.faceWidth.toFixed(4),
+        e.faceHeight.toFixed(4),
+        e.qualityReason || '',
         e.qualityState,
         e.qualityScore.toFixed(4),
         e.top1Score !== null ? e.top1Score.toFixed(4) : '',

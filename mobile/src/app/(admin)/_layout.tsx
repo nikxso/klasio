@@ -1,6 +1,6 @@
 import React from 'react';
 import { View } from 'react-native';
-import { Stack, Redirect, useRouter } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import { useSession } from '@/hooks/useSession';
 import { AccessRestrictedView } from '@/components/ui/kit';
 import { Colors } from '@/theme/tokens';
@@ -14,7 +14,7 @@ export default function AdminStackLayout() {
   }
 
   if (!isAuthenticated || !user) {
-    return <Redirect href="/" />;
+    return <View style={{ flex: 1, backgroundColor: Colors.cream }} />;
   }
 
   if (user?.role?.toUpperCase() === 'STUDENT') {

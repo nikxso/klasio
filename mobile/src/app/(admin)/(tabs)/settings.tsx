@@ -31,31 +31,7 @@ import { AppUpdateCard } from '@/components/ui/AppUpdateCard';
 
 export default function AdminSettingsScreen() {
   const router = useRouter();
-
-  if (!SessionStore.canManageSettings()) {
-    return (
-      <AccessRestrictedView
-        title="Settings Restricted"
-        message="Institutional policies, thresholds, and technical configurations require IT or Governance Administration authority."
-        requiredCapability="institution.manage"
-        onBack={() => {
-          if (router.canGoBack()) {
-            router.back();
-          } else {
-            const role = SessionStore.getUser()?.role?.toUpperCase();
-            if (role === 'STUDENT') {
-              router.replace('/(student)/(tabs)' as any);
-            } else if (role === 'FACULTY') {
-              router.replace('/(faculty)/(tabs)' as any);
-            } else {
-              router.replace('/(admin)' as any);
-            }
-          }
-        }}
-      />
-    );
-  }
-
+  const canManageSettings = SessionStore.canManageSettings();
   const navigation = useNavigation<any>();
   const [user, setUser] = useState<AuthUser | null>(SessionStore.getUser());
   const [facesSheet, setFacesSheet] = useState(false);
@@ -130,6 +106,30 @@ export default function AdminSettingsScreen() {
   const adminName = user?.fullName || 'Meera Nair';
   const adminId = user?.institutionalId || 'ADM-0007';
   const adminUserId = user?.id;
+
+  if (!canManageSettings) {
+    return (
+      <AccessRestrictedView
+        title="Settings Restricted"
+        message="Institutional policies, thresholds, and technical configurations require IT or Governance Administration authority."
+        requiredCapability="institution.manage"
+        onBack={() => {
+          if (router.canGoBack()) {
+            router.back();
+          } else {
+            const role = SessionStore.getUser()?.role?.toUpperCase();
+            if (role === 'STUDENT') {
+              router.replace('/(student)/(tabs)' as any);
+            } else if (role === 'FACULTY') {
+              router.replace('/(faculty)/(tabs)' as any);
+            } else {
+              router.replace('/(admin)' as any);
+            }
+          }
+        }}
+      />
+    );
+  }
 
   return (
     <Screen

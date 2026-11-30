@@ -673,9 +673,18 @@ export const SessionStore = {
     isInitialized = true;
     try {
       await SecureTokenStore.clearTokens();
+    } catch (e: any) {
+      if (shouldLogWarning(e)) {
+        console.warn('[SessionStore] secure token cleanup warning:', e?.message || e);
+      }
+    }
+
+    try {
       const db = await getSessionDb();
-      await db.runAsync('DELETE FROM local_auth_session WHERE id = 1;');
-      const userScopedTables = [
+      const tablesToClear = [
+        'local_auth_session',
+        // Clear every server-derived cache so the next account must fetch a
+        // fresh view using its own authorization context.
         'cached_rosters',
         'cached_embeddings',
         'cached_notifications',
@@ -683,20 +692,23 @@ export const SessionStore = {
         'cached_student_subject_history',
         'cached_student_requests',
       ];
-      for (const table of userScopedTables) {
+      for (const table of tablesToClear) {
         try {
-          await db.runAsync(`DELETE FROM ${table};`);
-        } catch {
-          // Table may not exist in minimal unit-test schemas
+          const where = table === 'local_auth_session' ? ' WHERE id = 1' : '';
+          await db.runAsync(`DELETE FROM ${table}${where};`);
+        } catch (e: any) {
+          if (shouldLogWarning(e)) {
+            console.warn(`[SessionStore] Could not clear ${table}:`, e?.message || e);
+          }
         }
       }
+      // Offline attendance and amendment writes are intentionally preserved
+      // until sync; they are user work, not disposable cached server data.
       if (!preservePendingSync) {
         await db.runAsync("DELETE FROM sync_queue WHERE sync_status = 'PENDING';");
       }
     } catch (e: any) {
-      if (shouldLogWarning(e)) {
-        console.warn('[SessionStore] clearSession storage warning:', e?.message || e);
-      }
+      if (shouldLogWarning(e)) console.warn('[SessionStore] local data cleanup warning:', e?.message || e);
     }
     sessionListeners.forEach((listener) => {
       try {

@@ -381,6 +381,14 @@ async def test_compute_legacy_role_hierarchical_projection_and_jwt_sync(
     )
     db_session.add(assignment)
     await db_session.flush()
+    db_session.add(
+        RoleAssignmentScope(
+            role_assignment_id=assignment.id,
+            institution_id=inst_uuid,
+            scope_type=RoleScopeType.INSTITUTION,
+        )
+    )
+    await db_session.flush()
 
     response = await async_client.post(
         "/api/v1/auth/login",

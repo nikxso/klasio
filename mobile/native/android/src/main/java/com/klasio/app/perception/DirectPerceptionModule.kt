@@ -618,7 +618,10 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         val mirrorInputHorizontally = options?.let {
             it.hasKey("mirrorInputHorizontally") && it.getBoolean("mirrorInputHorizontally")
         } ?: false
-        val targetDim = 640
+        val requestedTargetDim = options?.let {
+            if (it.hasKey("targetSize")) it.getInt("targetSize") else 640
+        } ?: 640
+        val targetDim = if (requestedTargetDim == 320) 320 else 640
 
         scope.launch {
             try {
@@ -833,6 +836,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
                     putString("modelVersion", "2023mar-ort-inmem")
                     putDouble("captureTimestamp", captureTimestampMs.toDouble())
                     putInt("facesCount", keep.size)
+                    putInt("sourceFrameWidth", origW)
+                    putInt("sourceFrameHeight", origH)
                     putArray("faces", facesArray)
                     putMap("timings", timingsMap)
                     putDouble("totalLatencyMs", totalE2EMs.toDouble())

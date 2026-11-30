@@ -13,8 +13,8 @@ Think of Klasio like a restaurant:
    Stores all users, departments, classes, student enrollments, and attendance records. Nothing works if the filing cabinet is locked/off.
 2. **FastAPI Backend (`backend/`) — The Kitchen & Brain**  
    Talks to the database, checks logins/permissions, records attendance, and **also acts as your self-hosted OTA Update Server** (`/api/v1/updates/*`).
-3. **Nginx (`nginx/`) — The Security Guard (Cloud / Staging Only)**  
-   Sits in front of the Backend on Azure. It handles HTTPS encryption, blocks login brute-force attacks (rate limiting), and passes safe requests to FastAPI. *(You don't need Nginx when developing locally on your laptop.)*
+3. **Nginx (`nginx/`) — The Request Filter (Azure Only)**
+   Proxies and rate-limits API traffic on the VM. The existing Cloudflare tunnel terminates public HTTPS and forwards requests to the backend. *(You don't need Nginx when developing locally.)*
 4. **Klasio Mobile App (`mobile/`) — The Phone App**  
    Built with Expo + React Native + native Android Kotlin. It runs **face detection & recognition 100% on the phone** (using YuNet + EdgeFace-XS ONNX models), saves data offline in SQLite, and syncs with the Backend.
 5. **Azure Cloud VM + Cloudflare Tunnel**  
@@ -78,20 +78,16 @@ curl http://localhost:8000/health/ready
 # Expected: {"status":"ready","database":"connected"}
 ```
 
-### (Optional) Running the Full Staging Stack Locally (with Nginx)
-If you want to test the exact same Docker + Nginx setup that Azure uses:
+### (Optional) Running the Production Compose Stack Locally
+If you want to test the same Docker + Nginx setup that Azure uses:
 
-1. Copy `.env.staging.example` to `.env.staging` and fill in a strong `POSTGRES_PASSWORD` and a 32+ character `SECRET_KEY` (generate one with `openssl rand -hex 32` — **never** include the word `insecure`).
-2. Generate self-signed SSL certificates if needed:
+1. Copy `.env.production.example` to `.env` and fill in a strong `POSTGRES_PASSWORD`, a 32+ character `SECRET_KEY`, and the exact browser origins.
+2. Start everything:
    ```bash
-   ./nginx/ssl/generate_self_signed.sh
+   docker compose -f docker-compose.production.yml --env-file .env up -d
    ```
-3. Start everything:
-   ```bash
-   docker compose -f docker-compose.staging.yml --env-file .env.staging up -d
-   ```
-   This starts `db`, runs `migration` (`alembic upgrade head`) once, starts `api` (port `8000`), and starts `proxy` (Nginx on HTTP `8001` / HTTPS `8443`).
-4. Handy database backup & restore scripts in `scripts/`:
+   This starts `db`, runs `migration` (`alembic upgrade head`) once, starts `api` (loopback port `8000`), and starts `proxy` (loopback port `8001`).
+3. Handy database backup & restore scripts in `scripts/`:
    ```bash
    ./scripts/backup_db.sh
    ./scripts/restore_db.sh ./backups/<backup_file>.dump --confirm
@@ -169,13 +165,13 @@ There are **3 automated pipelines** in `.github/workflows/`:
 
 | Workflow File | Name | When It Runs | What It Does |
 | :--- | :--- | :--- | :--- |
-| `ci.yml` | **Attendly CI Pipeline** | Every push or PR to `main`, `master`, `staging` | 1. Runs backend `alembic upgrade head`, `pytest` (must pass with **>= 80% coverage**), and checks OpenAPI contract sync.<br>2. Runs `npx tsc --noEmit` and mobile unit tests (`test:storage`, `test:gallery`, `test:sync`, `test:session`, `test:enrollment`).<br>3. Validates `docker-compose.staging.yml` syntax. |
-| `deploy-azure.yml` | **Deploy Backend to Azure Linux VM** | Push to `main`/`master`/`staging` touching `backend/**`, `docker-compose.staging.yml`, or `deploy-azure.yml` (or manual trigger) | 1. Builds the `backend/` Docker image and pushes it to `ghcr.io/nikxso/klasio-backend:latest`.<br>2. SSHs into your Azure VM, pulls the latest code & Docker image, and runs `docker compose -p klasio -f docker-compose.staging.yml up -d --remove-orphans`.<br>3. Checks `http://127.0.0.1:8000/docs` to confirm the server is healthy. |
+| `ci.yml` | **Attendly CI Pipeline** | Every push or PR to `main`, `master`, `staging` | 1. Runs backend migrations and pytest (coverage target **>= 80%**) plus OpenAPI contract checks.<br>2. Runs mobile TypeScript and regression suites.<br>3. Validates `docker-compose.production.yml`. |
+| `deploy-azure.yml` | **Deploy Backend to Azure VM** | Push to `main`/`master`/`staging` touching backend, production Compose, Nginx, or this workflow (or manual trigger) | Builds and tags the backend image, deploys only the isolated Klasio Compose project using the server’s protected `.env`, runs migrations, and checks API/proxy health. It does not remove orphan containers from other services. |
 | `build-apk.yml` | **Build Android Release APK** | Push touching `mobile/**`, GitHub Release published, or manual trigger | Compiles `klasio-release.apk` using Java 17 + Gradle and uploads it as a downloadable artifact. |
 
 ### Azure Pipeline Secrets & Variables (In GitHub Repo Settings)
 For `deploy-azure.yml` to deploy to your Azure VM automatically, make sure these are set in GitHub (**Settings -> Secrets and variables -> Actions**):
-- **Variable `AZURE_VM_HOST`**: Your Azure VM IP/domain (falls back to `20.244.48.12` if unset, **but the `deploy-vm` job requires `vars.AZURE_VM_HOST != ''` to run!**).
+- **Variable or secret `AZURE_VM_HOST`**: Your Azure VM IP or domain.
 - **Variable `AZURE_VM_USERNAME`**: SSH username (defaults to `deploy`).
 - **Variable `AZURE_SSH_PORT`**: SSH port (defaults to `22`).
 - **Variable `AZURE_PROJECT_PATH`**: Folder on the Azure VM (defaults to `/home/deploy/klasio`).
@@ -283,5 +279,5 @@ You should see `"status": "ready"`, the new `"update_id"`, `"bundle"`, and `"bun
   1. Check `/api/v1/updates/status` to confirm the new `update_id` is on the server.
   2. Remember: **Debug builds / Expo Go** do not apply `expo-updates` OTA bundles the same way a **Release APK** (`./gradlew assembleRelease` or `build-apk.yml`) does. Always test OTA on a Release APK.
   3. Check that `app.json` `version` (`1.0.0`) still matches `runtimeVersion` (`appVersion`).
-- **Staging Docker Compose fails to start API**:
-  Check `.env.staging`: `SECRET_KEY` must be at least 32 characters and must **not** contain the word `insecure`.
+- **Production Docker Compose fails to start API**:
+  Check the server `.env`: `SECRET_KEY` must be at least 32 characters, `DEBUG=false`, and `CORS_ORIGINS` must be explicit rather than `*`.

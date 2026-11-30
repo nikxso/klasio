@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { findNodeHandle } from 'react-native';
+import { Alert, findNodeHandle } from 'react-native';
 import { Camera } from 'react-native-vision-camera';
 
 import { API_BASE_URL } from '@/config/api';
@@ -19,7 +19,11 @@ import type {
   EnrollmentGuidanceState,
 } from '@/perception/contracts';
 import { float32ArrayToBase64, GallerySyncService } from '@/perception/gallerySync';
-import { capturePhotoFromCamera, uploadProfilePhoto } from '@/services/nativePerception';
+import {
+  capturePhotoFromCamera,
+  uploadProfilePhoto,
+  uploadProfilePhotoFile,
+} from '@/services/nativePerception';
 
 export type EnrollmentStatus = 'READY' | 'GUIDING' | 'UPLOADING' | 'SUCCESS' | 'FAILURE';
 
@@ -30,6 +34,7 @@ export interface UseFaceEnrollmentOptions {
   academicTermId?: string;
   teachingAssignmentId?: string;
   isFacultyAssisted?: boolean;
+  cameraFacing?: 'front' | 'back';
   onCompleted?: () => void;
 }
 
@@ -41,6 +46,7 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     academicTermId = '2026-FALL-SEM5',
     teachingAssignmentId,
     isFacultyAssisted = false,
+    cameraFacing = 'front',
     onCompleted,
   } = options;
 
@@ -54,16 +60,21 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const cameraRef = useRef<Camera>(null);
+  const cameraFacingRef = useRef<'front' | 'back'>(cameraFacing);
   const embedderRef = useRef<EdgeFaceEmbedder>(new EdgeFaceEmbedder());
   const detectorRef = useRef<DirectOnDeviceDetector>(new DirectOnDeviceDetector(null, 0.40));
   const controllerRef = useRef<GuidedFaceEnrollmentController | null>(null);
   const qualityGateRef = useRef<FaceQualityGate>(new FaceQualityGate());
   const frontalPhotoRef = useRef<string | null>(null);
+  const frontalPhotoBase64Ref = useRef<string | null>(null);
+
+  useEffect(() => {
+    cameraFacingRef.current = cameraFacing;
+  }, [cameraFacing]);
 
   // Dedicated directed photo alignment & capture phase refs
   const photoPhaseRef = useRef<'EMBEDDINGS' | 'PHOTO_ALIGNMENT' | 'PHOTO_DONE'>('EMBEDDINGS');
   const photoStableStartMsRef = useRef<number | null>(null);
-  const photoPhaseStartMsRef = useRef<number | null>(null);
 
   // Self-rescheduling loop & in-flight guard refs
   const inFlightRef = useRef<boolean>(false);
@@ -92,8 +103,45 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     setIsSubmitting(true);
     setStatus('UPLOADING');
     setErrorMessage(null);
+    const token = SessionStore.getToken();
 
     try {
+      let photoUploadWarning: string | null = null;
+
+      // Profile-photo storage is best-effort and must not block biometric
+      // enrollment. Try the regular file upload first, then the native base64
+      // capture path for React Native runtimes without file FormData support.
+      if (frontalPhotoRef.current) {
+        try {
+          await uploadProfilePhotoFile(profile.studentUserId, frontalPhotoRef.current, token);
+          frontalPhotoRef.current = null;
+        } catch (photoErr) {
+          console.warn('[FaceEnrollment] Profile photo file upload failed; trying base64 fallback:', photoErr);
+          if (frontalPhotoBase64Ref.current) {
+            try {
+              await uploadProfilePhoto(profile.studentUserId, frontalPhotoBase64Ref.current, token);
+              frontalPhotoBase64Ref.current = null;
+              frontalPhotoRef.current = null;
+            } catch (fallbackErr) {
+              console.warn('[FaceEnrollment] Base64 profile photo upload failed:', fallbackErr);
+              photoUploadWarning = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+            }
+          } else {
+            photoUploadWarning = photoErr instanceof Error ? photoErr.message : String(photoErr);
+          }
+        }
+      } else if (frontalPhotoBase64Ref.current) {
+        try {
+          await uploadProfilePhoto(profile.studentUserId, frontalPhotoBase64Ref.current, token);
+          frontalPhotoBase64Ref.current = null;
+        } catch (photoErr) {
+          console.warn('[FaceEnrollment] Base64 profile photo upload failed:', photoErr);
+          photoUploadWarning = photoErr instanceof Error ? photoErr.message : String(photoErr);
+        }
+      } else {
+        photoUploadWarning = 'A profile photo was not captured.';
+      }
+
       // Calculate real measured quality score from captured samples (not hardcoded 0.88 or 0.91)
       const samples = controllerRef.current.state?.samplesCaptured || [];
       const measuredQuality = samples.length > 0
@@ -121,7 +169,6 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         quality_score: measuredQuality,
       };
 
-      const token = SessionStore.getToken();
       const res = await fetch(`${API_BASE_URL}/api/v1/biometrics/enrollment`, {
         method: 'POST',
         headers: {
@@ -167,18 +214,14 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         }
       }
 
-      // Upload captured frontal display photo so faculty can see the student's face on profile and rosters
-      if (frontalPhotoRef.current) {
-        try {
-          await uploadProfilePhoto(profile.studentUserId, frontalPhotoRef.current, token);
-          console.log('[FaceEnrollment] Frontal profile photo uploaded successfully for student:', profile.studentUserId);
-        } catch (photoErr) {
-          console.warn('[FaceEnrollment] Frontal photo upload warning:', photoErr);
-        }
-      }
-
       setEnrollmentComplete(true);
       setStatus('SUCCESS');
+      if (photoUploadWarning) {
+        Alert.alert(
+          'Face registered; profile photo not updated',
+          'Face registration succeeded, but the profile photo could not be saved. You can update the photo later from your profile.'
+        );
+      }
       if (onCompleted) {
         onCompleted();
       }
@@ -206,6 +249,9 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
       if (nodeHandle) {
         detectorRef.current.setCameraTag(nodeHandle);
       }
+      // VisionCamera mirrors the front preview by default. Undo that for pose
+      // estimation and canonical face alignment; leave rear camera frames alone.
+      detectorRef.current.setMirrorInputHorizontally(cameraFacingRef.current === 'front');
 
       const rawFrame: RawFrame = {
         width: 640,
@@ -215,11 +261,16 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         captureTimestampMs: now,
         data: '',
         rotationDegrees: 0,
+        cameraTag: nodeHandle,
       };
 
       let liveDetections: FaceDetectionResult[] = [];
       try {
         const detResult = await detectorRef.current.detectFacesDetailed(rawFrame);
+        if (detResult.sourceFrameWidth && detResult.sourceFrameHeight) {
+          rawFrame.width = detResult.sourceFrameWidth;
+          rawFrame.height = detResult.sourceFrameHeight;
+        }
         liveDetections = detResult.results || [];
       } catch {
         // Camera preview not bound or frame dropped
@@ -233,14 +284,13 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         const captured = controllerRef.current.state?.samplesCaptured.length || 0;
         setSampleIndex(captured);
 
-        // When all 3 diverse embeddings are captured, direct the face to center for profile snapshot
-        if (nextState === 'COMPLETED' || captured >= 3) {
+        // After all four samples are captured, guide the user into a separate profile-photo capture.
+        if (nextState === 'COMPLETED' || captured >= 4) {
           photoPhaseRef.current = 'PHOTO_ALIGNMENT';
-          photoPhaseStartMsRef.current = now;
           photoStableStartMsRef.current = null;
-          setSampleIndex(3); // Advance to 4th step (Profile photo alignment)
+          setSampleIndex(4); // Advance to the profile photo step
           setGuidanceState('LOOK_AT_CAMERA');
-          setGuidanceMessage('Look directly at camera · Center your face for profile photo');
+          setGuidanceMessage('Face forward · Center your head for the profile photo');
         }
       } else if (photoPhaseRef.current === 'PHOTO_ALIGNMENT') {
         // Step 4: Directed frontal profile photo capture with eye-on-camera & centered face angle
@@ -271,62 +321,66 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
           const pitch = q.metrics.pitchDegrees;
           const roll = q.metrics.rollDegrees;
 
-          const elapsedPhaseMs = now - (photoPhaseStartMsRef.current || now);
-          const forceCapture = elapsedPhaseMs > 7000;
-
-          if (!forceCapture && cx < 0.38) {
+          if (cx < 0.38) {
             photoStableStartMsRef.current = null;
             setGuidanceState('CENTER_FACE');
             setGuidanceMessage('Move slightly right');
-          } else if (!forceCapture && cx > 0.62) {
+          } else if (cx > 0.62) {
             photoStableStartMsRef.current = null;
             setGuidanceState('CENTER_FACE');
             setGuidanceMessage('Move slightly left');
-          } else if (!forceCapture && cy < 0.28) {
+          } else if (cy < 0.28) {
             photoStableStartMsRef.current = null;
             setGuidanceState('CENTER_FACE');
             setGuidanceMessage('Move slightly down');
-          } else if (!forceCapture && cy > 0.72) {
+          } else if (cy > 0.72) {
             photoStableStartMsRef.current = null;
             setGuidanceState('CENTER_FACE');
             setGuidanceMessage('Move slightly up');
-          } else if (!forceCapture && (b.width < 0.18 || b.width * b.height < 0.08)) {
+          } else if (b.width < 0.18 || b.width * b.height < 0.08) {
             photoStableStartMsRef.current = null;
             setGuidanceState('MOVE_CLOSER');
             setGuidanceMessage('Move closer to the camera');
-          } else if (!forceCapture && (b.width > 0.85 || b.width * b.height > 0.70)) {
+          } else if (b.width > 0.85 || b.width * b.height > 0.70) {
             photoStableStartMsRef.current = null;
             setGuidanceState('MOVE_AWAY');
             setGuidanceMessage('Move back slightly');
-          } else if (!forceCapture && yaw > 8) {
+          } else if (yaw > 8) {
             photoStableStartMsRef.current = null;
             setGuidanceState('LOOK_AT_CAMERA');
             setGuidanceMessage('Turn head slightly left towards center');
-          } else if (!forceCapture && yaw < -8) {
+          } else if (yaw < -8) {
             photoStableStartMsRef.current = null;
             setGuidanceState('LOOK_AT_CAMERA');
             setGuidanceMessage('Turn head slightly right towards center');
-          } else if (!forceCapture && pitch > 10) {
+          } else if (pitch > 10) {
             photoStableStartMsRef.current = null;
             setGuidanceState('LOOK_AT_CAMERA');
             setGuidanceMessage('Lower your chin slightly');
-          } else if (!forceCapture && pitch < -10) {
+          } else if (pitch < -10) {
             photoStableStartMsRef.current = null;
             setGuidanceState('LOOK_AT_CAMERA');
             setGuidanceMessage('Raise your chin slightly');
-          } else if (!forceCapture && Math.abs(roll) > 10) {
+          } else if (Math.abs(roll) > 10) {
             photoStableStartMsRef.current = null;
             setGuidanceState('LOOK_AT_CAMERA');
             setGuidanceMessage('Keep your head level');
           } else {
-            // Face is centered, eyes looking at camera, angles level!
+            if (q.state === 'POOR') {
+              photoStableStartMsRef.current = null;
+              setGuidanceState('IMPROVE_LIGHTING');
+              setGuidanceMessage('Keep your full face visible and improve the lighting');
+              return;
+            }
+
+            // Capture only a clear, centered face after it stays steady.
             if (photoStableStartMsRef.current === null) {
               photoStableStartMsRef.current = now;
             }
             const stableMs = now - photoStableStartMsRef.current;
-            if (stableMs < 350 && !forceCapture) {
+            if (stableMs < 700) {
               setGuidanceState('HOLD_STILL');
-              setGuidanceMessage('Hold still · Centered! (Capturing...)');
+              setGuidanceMessage('Hold still · face is centered, capturing shortly');
             } else {
               photoPhaseRef.current = 'PHOTO_DONE';
               setGuidanceState('CAPTURING');
@@ -335,12 +389,20 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
 
               if (nodeHandle) {
                 try {
-                  const snap = await capturePhotoFromCamera(nodeHandle);
-                  if (snap?.base64) {
-                    frontalPhotoRef.current = snap.base64;
+                  const photo = await cameraRef.current?.takePhoto({ flash: 'off' });
+                  if (photo?.path) {
+                    frontalPhotoRef.current = photo.path;
                   }
                 } catch (snapErr) {
                   console.warn('[FaceEnrollment] Profile snap capture warning:', snapErr);
+                }
+                try {
+                  const fallbackPhoto = await capturePhotoFromCamera(nodeHandle);
+                  if (fallbackPhoto.success && fallbackPhoto.base64) {
+                    frontalPhotoBase64Ref.current = fallbackPhoto.base64;
+                  }
+                } catch (fallbackErr) {
+                  console.warn('[FaceEnrollment] Native preview photo fallback failed:', fallbackErr);
                 }
               }
 
@@ -369,18 +431,18 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
 
     cancelLoop();
     frontalPhotoRef.current = null;
+    frontalPhotoBase64Ref.current = null;
     photoPhaseRef.current = 'EMBEDDINGS';
     photoStableStartMsRef.current = null;
-    photoPhaseStartMsRef.current = null;
 
     try {
       await embedderRef.current.initialize();
       const controller = new GuidedFaceEnrollmentController(embedderRef.current, {
-        targetSamples: 3,
+        targetSamples: 4,
         stabilizationRequiredMs: 400,
         minPairwiseConsistency: 0.60,
         expectedManifest: EDGEFACE_XS_MANIFEST,
-        steps: ['FRONTAL', 'SLIGHT_LEFT', 'SLIGHT_RIGHT'],
+        steps: ['FRONTAL', 'SLIGHT_LEFT', 'SLIGHT_RIGHT', 'SMILE_OR_EXPRESSION'],
         enforcePoseAngles: true,
       });
 
@@ -415,6 +477,7 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     return () => {
       cancelLoop();
     frontalPhotoRef.current = null;
+      frontalPhotoBase64Ref.current = null;
     };
   }, [cancelLoop]);
 

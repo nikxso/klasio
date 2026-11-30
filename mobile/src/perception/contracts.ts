@@ -40,6 +40,8 @@ export interface RawFrame {
   uri?: string;
   frameId?: string;
   captureTimestampMs?: number;
+  /** Native camera view handle used by on-device perception adapters. */
+  cameraTag?: number | null;
 }
 
 export interface FaceDetectionResult {

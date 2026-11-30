@@ -41,7 +41,8 @@ const POSES = [
   { label: 'Look straight ahead', sublabel: 'Neutral expression', icon: Smile, step: 'FRONTAL' as const },
   { label: 'Turn slightly left', sublabel: 'Keep eyes level', icon: ArrowLeft, step: 'SLIGHT_LEFT' as const },
   { label: 'Turn slightly right', sublabel: 'Keep eyes level', icon: ArrowRight, step: 'SLIGHT_RIGHT' as const },
-  { label: 'Look directly into camera', sublabel: 'Center face for profile photo', icon: ScanFace, step: 'PROFILE_PHOTO' as const },
+  { label: 'Smile naturally', sublabel: 'Face the camera', icon: Smile, step: 'SMILE_OR_EXPRESSION' as const },
+  { label: 'Face forward', sublabel: 'Center your head for the profile photo', icon: ScanFace, step: 'PROFILE_PHOTO' as const },
 ];
 
 export default function FacultyEnrollmentScreen() {
@@ -169,11 +170,11 @@ export default function FacultyEnrollmentScreen() {
           <View style={styles.guidanceBox}>
             <Text style={styles.guidanceTitle}>Guided Multi-Sample Capture</Text>
             <Text style={styles.guidanceBody}>
-              The student will be guided through 4 consecutive genuine face observations:
+              The student will follow clear prompts for four face samples, then hold still for the profile photo. Keep the eyes, nose, and mouth visible; use everyday glasses if worn regularly.
             </Text>
             <View style={styles.stepItem}>
               <Text style={styles.stepNum}>1.</Text>
-              <Text style={styles.stepText}>Frontal direct view with neutral expression</Text>
+              <Text style={styles.stepText}>Face forward with a neutral expression</Text>
             </View>
             <View style={styles.stepItem}>
               <Text style={styles.stepNum}>2.</Text>
@@ -185,7 +186,11 @@ export default function FacultyEnrollmentScreen() {
             </View>
             <View style={styles.stepItem}>
               <Text style={styles.stepNum}>4.</Text>
-              <Text style={styles.stepText}>Direct eye-on-camera snapshot for profile photo</Text>
+              <Text style={styles.stepText}>Smile naturally while facing the camera</Text>
+            </View>
+            <View style={styles.stepItem}>
+              <Text style={styles.stepNum}>5.</Text>
+              <Text style={styles.stepText}>Centered, steady high-quality profile photo</Text>
             </View>
           </View>
 
@@ -214,6 +219,9 @@ export default function FacultyEnrollmentScreen() {
             style={StyleSheet.absoluteFill}
             device={device}
             isActive={status === 'GUIDING'}
+            photo
+            photoHdr={false}
+            photoQualityBalance="quality"
           />
         ) : (
           <View style={[StyleSheet.absoluteFill, styles.cameraPlaceholder]}>
@@ -329,7 +337,7 @@ export default function FacultyEnrollmentScreen() {
             </View>
             <View style={styles.summaryRow}>
               <Text style={styles.summaryLabel}>Multi-Sample Poses</Text>
-              <Text style={styles.summaryValue}>3 of 3 (Frontal, Left, Right)</Text>
+              <Text style={styles.summaryValue}>4 samples (Frontal, Left, Right, Smile)</Text>
             </View>
             <View style={styles.summaryRow}>
               <Text style={styles.summaryLabel}>Measured Quality Score</Text>

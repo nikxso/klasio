@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Stack, useRootNavigationState, useRouter, useSegments } from 'expo-router';
+import { Redirect, Stack, useRootNavigationState, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -40,23 +40,20 @@ function AuthNavigationGuard() {
   const router = useRouter();
   const redirectingRef = useRef(false);
 
+  const topSegment = segments[0] as string | undefined;
   useEffect(() => {
-    if (!isLoaded || !rootNavigationState?.key) {
-      return;
-    }
-    const topSegment = segments[0] as string | undefined;
-    if (!isAuthenticated && topSegment && PROTECTED_TOP_SEGMENTS.has(topSegment)) {
-      if (!redirectingRef.current) {
-        redirectingRef.current = true;
-        if (router.canDismiss()) {
-          router.dismissAll();
-        }
-        router.replace('/' as any);
-      }
-    } else {
+    if (!isLoaded || !rootNavigationState?.key) return;
+
+    const mustLeaveProtectedRoute =
+      !isAuthenticated && topSegment != null && PROTECTED_TOP_SEGMENTS.has(topSegment);
+
+    if (mustLeaveProtectedRoute && !redirectingRef.current) {
+      redirectingRef.current = true;
+      router.replace('/' as any);
+    } else if (!mustLeaveProtectedRoute) {
       redirectingRef.current = false;
     }
-  }, [isAuthenticated, isLoaded, rootNavigationState?.key, segments, router]);
+  }, [isAuthenticated, isLoaded, rootNavigationState?.key, topSegment, router]);
 
   return null;
 }

@@ -35,7 +35,8 @@ const POSES = [
   { label: 'Look straight ahead', sublabel: 'Neutral expression', icon: Smile, step: 'FRONTAL' as const },
   { label: 'Turn slightly left', sublabel: 'Keep eyes level', icon: ArrowLeft, step: 'SLIGHT_LEFT' as const },
   { label: 'Turn slightly right', sublabel: 'Keep eyes level', icon: ArrowRight, step: 'SLIGHT_RIGHT' as const },
-  { label: 'Look directly into camera', sublabel: 'Center face for profile photo', icon: ScanFace, step: 'PROFILE_PHOTO' as const },
+  { label: 'Smile naturally', sublabel: 'Face the camera', icon: Smile, step: 'SMILE_OR_EXPRESSION' as const },
+  { label: 'Face forward', sublabel: 'Center your head for the profile photo', icon: ScanFace, step: 'PROFILE_PHOTO' as const },
 ];
 
 export default function StudentEnrollmentScreen() {
@@ -46,26 +47,9 @@ export default function StudentEnrollmentScreen() {
   // Authenticated student context
   const currentUser = SessionStore.getUser();
 
-  if (!currentUser) {
-    return (
-      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: Colors.cream, padding: 24 }}>
-        <Text style={{ fontSize: 18, fontWeight: '700', color: Colors.ink, marginBottom: 8 }}>Authentication Required</Text>
-        <Text style={{ fontSize: 14, color: Colors.soft, textAlign: 'center', marginBottom: 20 }}>
-          Please sign in to your student account before registering biometric credentials.
-        </Text>
-        <Pressable
-          onPress={() => router.replace('/')}
-          style={{ paddingHorizontal: 20, paddingVertical: 12, backgroundColor: Colors.forest, borderRadius: 14 }}
-        >
-          <Text style={{ color: '#ffffff', fontWeight: '600', fontSize: 14 }}>Return to Sign In</Text>
-        </Pressable>
-      </View>
-    );
-  }
-
-  const studentUserId = currentUser.id;
-  const institutionalId = currentUser.institutionalId || '';
-  const studentName = currentUser.fullName || 'Student';
+  const studentUserId = currentUser?.id ?? '';
+  const institutionalId = currentUser?.institutionalId || '';
+  const studentName = currentUser?.fullName || 'Student';
 
   // -1: Introduction / Consent screen; 0: Active guided camera registration
   const [sessionActive, setSessionActive] = useState<boolean>(false);
@@ -88,6 +72,23 @@ export default function StudentEnrollmentScreen() {
     academicTermId: '2026-FALL-SEM5',
     isFacultyAssisted: false,
   });
+
+  if (!currentUser) {
+    return (
+      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: Colors.cream, padding: 24 }}>
+        <Text style={{ fontSize: 18, fontWeight: '700', color: Colors.ink, marginBottom: 8 }}>Authentication Required</Text>
+        <Text style={{ fontSize: 14, color: Colors.soft, textAlign: 'center', marginBottom: 20 }}>
+          Please sign in to your student account before registering biometric credentials.
+        </Text>
+        <Pressable
+          onPress={() => router.replace('/')}
+          style={{ paddingHorizontal: 20, paddingVertical: 12, backgroundColor: Colors.forest, borderRadius: 14 }}
+        >
+          <Text style={{ color: '#ffffff', fontWeight: '600', fontSize: 14 }}>Return to Sign In</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   const handleBack = () => {
     cancelLoop();
@@ -142,7 +143,7 @@ export default function StudentEnrollmentScreen() {
             <View style={styles.guidanceTextCol}>
               <Text style={styles.guidanceTitle}>Guided Multi-Angle & Centered Photo</Text>
               <Text style={styles.guidanceDesc}>
-                You will be prompted to look forward, slightly left, slightly right, and center your face for your official profile photo.
+                Follow the prompts for four clear face samples, then hold still for your profile photo. Wear your usual glasses if you use them; keep your eyes, nose, and mouth visible.
               </Text>
             </View>
           </View>
@@ -162,7 +163,7 @@ export default function StudentEnrollmentScreen() {
             <View style={styles.guidanceTextCol}>
               <Text style={styles.guidanceTitle}>Your biometric privacy</Text>
               <Text style={styles.guidanceDesc}>
-                {Brand.name} never stores photos or video. Raw camera frames stay in ephemeral memory; only an encrypted 512-D mathematical template is retained.
+                Live camera frames are processed on-device. We save the profile photo you capture and retain a 512-D face template for attendance verification.
               </Text>
             </View>
           </View>
@@ -218,6 +219,9 @@ export default function StudentEnrollmentScreen() {
               ref={cameraRef}
               style={StyleSheet.absoluteFill}
               device={frontDevice}
+              photo
+              photoHdr={false}
+              photoQualityBalance="quality"
               isActive={sessionActive && !enrollmentComplete}
             />
           ) : null}

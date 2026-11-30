@@ -30,22 +30,26 @@ import { RoleAssignmentInfo, SessionStore } from '@/storage/sessionStore';
 export function resolveTargetRoute(user?: { permissions?: string[]; role?: string } | null): string {
   const role = user?.role ? user.role.toUpperCase() : '';
   const perms = Array.isArray(user?.permissions) ? user.permissions : [];
+  const canConductAttendance = perms.some(
+    p => p === 'attendance.session.start' || p === 'attendance.session.create'
+  );
+  const hasAdministrativePermissions = perms.some(
+    p => p.startsWith('institution.') || p.startsWith('campus.') || p.startsWith('access_control.')
+  );
 
   // 1. Explicit Student role or student self-enrollment always routes to student workspace
   if (role === 'STUDENT' || (perms.some(p => p === 'biometrics.enroll.self') && !perms.some(p => p === 'attendance.session.start'))) {
     return '/(student)';
   }
 
-  // 2. Admin-tier users (even if they also hold attendance.session.start) route to admin console
-  if (
-    role === 'ADMIN' ||
-    perms.some(p => p.startsWith('institution.') || p.startsWith('campus.') || p.startsWith('access_control.'))
-  ) {
+  // 2. Explicit admin capabilities take precedence for genuine dual-role administrators.
+  // A legacy ADMIN projection with only faculty permissions must stay in the faculty shell.
+  if (hasAdministrativePermissions || (role === 'ADMIN' && !canConductAttendance)) {
     return '/(admin)';
   }
 
   // 3. Direct attendance conduct capabilities (Faculty, TAs, HoD dual-role)
-  if (perms.some(p => p === 'attendance.session.start' || p === 'attendance.session.create') || role === 'FACULTY') {
+  if (canConductAttendance || role === 'FACULTY') {
     return '/(faculty)';
   }
 

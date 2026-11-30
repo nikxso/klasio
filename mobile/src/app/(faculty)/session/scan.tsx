@@ -342,7 +342,7 @@ export default function FacultyScanningScreen() {
                   </TouchableOpacity>
                 </View>
                 <Text style={styles.calibrationSubtitle}>
-                  Logs top-1, top-2 score, quality and track id per detected face for threshold calibration.
+                  Logs scores, quality, camera, detector and mirror orientation for each tracked face. It stores no face images.
                 </Text>
 
                 <View style={[styles.calibrationHeaderRow, { marginTop: 12 }]}>

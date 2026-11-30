@@ -204,26 +204,29 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
         return 'LOOK_AT_CAMERA';
       }
     } else if (this.config.enforcePoseAngles && this._state.currentStep === 'SLIGHT_LEFT') {
-      if (quality.metrics.yawDegrees > -4) {
+      // Keep the diversity poses deliberately small. Large turns produce
+      // embeddings that can fail the same-person consistency check and trap
+      // users in a repeated retake loop.
+      if (quality.metrics.yawDegrees > -6) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
         this._state.guidanceMessage = 'Turn your head slightly to your left';
         return 'TURN_SLIGHTLY';
       }
-      if (quality.metrics.yawDegrees < -35 || Math.abs(quality.metrics.pitchDegrees) > 15) {
+      if (quality.metrics.yawDegrees < -14 || Math.abs(quality.metrics.pitchDegrees) > 12) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
         this._state.guidanceMessage = 'Turn back slightly towards center';
         return 'TURN_SLIGHTLY';
       }
     } else if (this.config.enforcePoseAngles && this._state.currentStep === 'SLIGHT_RIGHT') {
-      if (quality.metrics.yawDegrees < 4) {
+      if (quality.metrics.yawDegrees < 6) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
         this._state.guidanceMessage = 'Turn your head slightly to your right';
         return 'TURN_SLIGHTLY';
       }
-      if (quality.metrics.yawDegrees > 35 || Math.abs(quality.metrics.pitchDegrees) > 15) {
+      if (quality.metrics.yawDegrees > 14 || Math.abs(quality.metrics.pitchDegrees) > 12) {
         this.resetStabilization();
         this._state.guidance = 'TURN_SLIGHTLY';
         this._state.guidanceMessage = 'Turn back slightly towards center';
@@ -263,7 +266,7 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
 
     if (stableDuration < this.config.stabilizationRequiredMs) {
       this._state.guidance = 'HOLD_STILL';
-      this._state.guidanceMessage = `Hold still (${Math.round((stableDuration / this.config.stabilizationRequiredMs) * 100)}%)...`;
+      this._state.guidanceMessage = `Hold still · sample ${this._state.samplesCaptured.length + 1} of ${this.config.targetSamples}`;
       return 'HOLD_STILL';
     }
 
@@ -277,6 +280,7 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
       landmarks: detection.landmarks,
       embedding: detection.embedding,
       embeddingBase64: detection.embeddingBase64,
+      cameraTag: frame.cameraTag,
     };
 
     let embedding: Float32Array;
@@ -379,9 +383,11 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
       case 'FRONTAL':
         return 'look straight at the camera with a neutral expression';
       case 'SLIGHT_LEFT':
-        return 'turn your head slightly to your left';
+        return 'turn your head a little to your left (←), then hold still';
       case 'SLIGHT_RIGHT':
-        return 'turn your head slightly to your right';
+        return 'turn your head a little to your right (→), then hold still';
+      case 'SMILE_OR_EXPRESSION':
+        return 'face the camera and smile naturally, then hold still';
       case 'SMILE_OR_EXPRESSION':
         return 'smile naturally';
       case 'SLIGHT_ANGLE':
@@ -393,7 +399,13 @@ export class GuidedFaceEnrollmentController implements IGuidedFaceEnrollmentCont
     this.resetStabilization();
     if (this._state) {
       this._state.guidance = 'VALIDATION_FAILED';
-      this._state.guidanceMessage = `Validation failed: ${reason}. Please retake.`;
+      if (reason.toLowerCase().includes('consistency')) {
+        this._state.guidanceMessage = this._state.currentStep === 'SLIGHT_LEFT' || this._state.currentStep === 'SLIGHT_RIGHT'
+          ? 'That turn was too strong. Turn only a little toward center and hold still.'
+          : 'We could not match this sample to your first pose. Face forward and hold still.';
+      } else {
+        this._state.guidanceMessage = 'We could not capture this sample. Keep your face centered and hold still to try again.';
+      }
       this._state.failureReason = reason;
     }
     return 'VALIDATION_FAILED';

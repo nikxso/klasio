@@ -113,9 +113,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Validate Staging Docker Compose Syntax
+      - name: Validate Production Docker Compose Syntax
         env:
           SECRET_KEY: "ci-validation-secret-key-32-chars-min"
           POSTGRES_PASSWORD: "ci_secure_db_password_24chars"
+          ENVIRONMENT: "production"
+          DEBUG: "false"
+          CORS_ORIGINS: "https://attendance.example.edu"
         run: |
-          docker compose -f docker-compose.staging.yml config
+          docker compose -f docker-compose.production.yml config

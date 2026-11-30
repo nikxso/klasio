@@ -1,7 +1,8 @@
 # ==============================================================================
-# Attendly - Staging Deployment Docker Compose
-# Orchestrates PostgreSQL 16, isolated one-shot Alembic migration,
-# FastAPI application (non-root), and Nginx reverse proxy with TLS & rate limiting.
+# Klasio - Production Deployment Docker Compose
+# Orchestrates PostgreSQL 16, an isolated Alembic migration, FastAPI, and Nginx.
+# Preserve the existing staging network and volume names: the Azure tunnel and
+# deployed database already use them.
 # ==============================================================================
 
 name: klasio
@@ -35,7 +36,7 @@ services:
   # 2. One-Shot Alembic Migration Runner (Prevents concurrent migration race)
   # ----------------------------------------------------------------------------
   migration:
-    image: ghcr.io/nikxso/klasio-backend:latest
+    image: ghcr.io/nikxso/klasio-backend:${KLASIO_IMAGE_TAG:-latest}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -43,9 +44,12 @@ services:
     restart: "no"
     command: ["alembic", "upgrade", "head"]
     environment:
-      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      DEBUG: ${DEBUG:-false}
+      APP_NAME: ${APP_NAME:-Klasio Biometric Attendance API}
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-atten_user}:${POSTGRES_PASSWORD:-atten_password}@db:5432/${POSTGRES_DB:-atten_staging_db}}
       SECRET_KEY: ${SECRET_KEY}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://staging.attendly.institution.edu}
     depends_on:
       db:
         condition: service_healthy
@@ -56,7 +60,7 @@ services:
   # 3. FastAPI Application Backend (Runs as non-root user appuser)
   # ----------------------------------------------------------------------------
   api:
-    image: ghcr.io/nikxso/klasio-backend:latest
+    image: ghcr.io/nikxso/klasio-backend:${KLASIO_IMAGE_TAG:-latest}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -64,17 +68,17 @@ services:
     restart: unless-stopped
     command: ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
     environment:
-      ENVIRONMENT: ${ENVIRONMENT:-staging}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
       DEBUG: ${DEBUG:-false}
-      APP_NAME: ${APP_NAME:-Automated Student Attendance API (Staging)}
+      APP_NAME: ${APP_NAME:-Klasio Biometric Attendance API}
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-atten_user}:${POSTGRES_PASSWORD:-atten_password}@db:5432/${POSTGRES_DB:-atten_staging_db}}
       SECRET_KEY: ${SECRET_KEY}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
-      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://staging.attendly.institution.edu}
       ATTENDANCE_CORRECTION_WINDOW_DAYS: ${ATTENDANCE_CORRECTION_WINDOW_DAYS:-7}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -96,19 +100,17 @@ services:
       - staging_public
 
   # ----------------------------------------------------------------------------
-  # 4. Nginx Reverse Proxy & TLS Termination
+  # 4. Nginx Request Proxy (public TLS terminates at Cloudflare)
   # ----------------------------------------------------------------------------
   proxy:
     image: nginx:alpine
     container_name: klasio_proxy
     restart: unless-stopped
     ports:
-      - "8001:80"
-      - "8443:443"
+      - "127.0.0.1:8001:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro,z
       - ./nginx/conf.d:/etc/nginx/conf.d:ro,z
-      - ./nginx/ssl:/etc/nginx/ssl:ro,z
     depends_on:
       api:
         condition: service_healthy

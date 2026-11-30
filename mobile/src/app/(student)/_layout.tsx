@@ -1,6 +1,6 @@
 import React from 'react';
 import { View } from 'react-native';
-import { Stack, Redirect } from 'expo-router';
+import { Stack } from 'expo-router';
 import { useSession } from '@/hooks/useSession';
 import { Colors } from '@/theme/tokens';
 
@@ -12,7 +12,7 @@ export default function StudentStackLayout() {
   }
 
   if (!isAuthenticated) {
-    return <Redirect href="/" />;
+    return <View style={{ flex: 1, backgroundColor: Colors.cream }} />;
   }
 
   return (

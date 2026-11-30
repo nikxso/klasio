@@ -3,12 +3,16 @@ import { SessionStore } from '@/storage/sessionStore';
 
 /**
  * Standardized sign-out helper:
- * 1. Best-effort server-side revocation via POST /api/v1/auth/logout (2.5s timeout).
- * 2. Full local teardown of SecureStore tokens, SQLite session, and user-scoped caches.
+ * 1. Immediately tear down local tokens, SQLite session, and user-scoped caches.
+ * 2. Best-effort server-side revocation via POST /api/v1/auth/logout (2.5s timeout).
  */
 export async function performSignOut(): Promise<void> {
   const token = SessionStore.getToken();
   const refreshToken = SessionStore.getRefreshToken();
+
+  // Clear local auth first so navigation to sign-in never waits on network
+  // availability or a slow logout endpoint.
+  await SessionStore.clearSession(true);
 
   if (token) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -30,5 +34,4 @@ export async function performSignOut(): Promise<void> {
     }
   }
 
-  await SessionStore.clearSession(true);
 }

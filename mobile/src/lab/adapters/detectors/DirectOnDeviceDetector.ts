@@ -22,6 +22,7 @@ export class DirectOnDeviceDetector implements IFaceDetector {
   private cameraTag: number | null = null;
   private mirrorInputHorizontally = false;
   private confidenceThreshold: number = 0.35;
+  private inferenceSize: 320 | 640 = 640;
   private lastTimings: DetailedPerceptionTimings | null = null;
 
   constructor(cameraTag?: number | null, confidenceThreshold: number = 0.35) {
@@ -35,6 +36,10 @@ export class DirectOnDeviceDetector implements IFaceDetector {
 
   public setMirrorInputHorizontally(mirror: boolean) {
     this.mirrorInputHorizontally = mirror;
+  }
+
+  public setInferenceSize(size: 320 | 640) {
+    this.inferenceSize = size;
   }
 
   public async initialize(modelPath?: string): Promise<void> {
@@ -62,6 +67,8 @@ export class DirectOnDeviceDetector implements IFaceDetector {
   public async detectFacesDetailed(frame: RawFrame): Promise<{
     results: FaceDetectionResult[];
     timings?: DetailedPerceptionTimings;
+    sourceFrameWidth?: number;
+    sourceFrameHeight?: number;
   }> {
     if (!this.isInitialized) {
       await this.initialize();
@@ -78,6 +85,7 @@ export class DirectOnDeviceDetector implements IFaceDetector {
       confidenceThreshold: this.confidenceThreshold,
       computeEmbeddings: false,
       mirrorInputHorizontally: this.mirrorInputHorizontally,
+      targetSize: this.inferenceSize,
     });
 
     const clientEnd = performance.now();
@@ -145,7 +153,12 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     };
 
     this.lastTimings = timings;
-    return { results: faces, timings };
+    return {
+      results: faces,
+      timings,
+      sourceFrameWidth: nativeRes.sourceFrameWidth,
+      sourceFrameHeight: nativeRes.sourceFrameHeight,
+    };
   }
 
   public async dispose(): Promise<void> {

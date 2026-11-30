@@ -125,7 +125,8 @@ STUDENT_ROLE_CODES: Set[str] = {
 def compute_legacy_role(user: User, role_assignments: List[RoleAssignment]) -> UserRole:
     """Compute backward-compatible UserRole (ADMIN, FACULTY, STUDENT) using tiered privilege hierarchy.
 
-    Evaluates active role templates first:
+    Evaluates active, scoped role assignments first. An assignment without a scope grants
+    no resource access and must not elevate the legacy role or JWT claim:
     1. ADMIN if any admin-tier template is assigned.
     2. FACULTY if any academic/teaching/auditor template is assigned.
     3. STUDENT if student template is assigned.
@@ -134,7 +135,7 @@ def compute_legacy_role(user: User, role_assignments: List[RoleAssignment]) -> U
     assigned_codes = {
         ra.role_template.code
         for ra in role_assignments
-        if ra.role_template and ra.role_template.is_active
+        if ra.role_template and ra.role_template.is_active and ra.scopes
     }
 
     if assigned_codes & ADMIN_ROLE_CODES:

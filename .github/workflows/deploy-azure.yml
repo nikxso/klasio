@@ -5,7 +5,8 @@ on:
     branches: [main, master, staging]
     paths:
       - 'backend/**'
-      - 'docker-compose.staging.yml'
+      - 'docker-compose.production.yml'
+      - 'nginx/**'
       - '.github/workflows/deploy-azure.yml'
   workflow_dispatch:
 
@@ -50,16 +51,28 @@ jobs:
     name: Deploy to Azure VM via SSH
     runs-on: ubuntu-latest
     needs: build-and-push-container
-    if: vars.AZURE_VM_HOST != ''
 
     steps:
+      - name: Check Azure deployment configuration
+        id: azure-config
+        env:
+          AZURE_VM_HOST: ${{ vars.AZURE_VM_HOST || secrets.AZURE_VM_HOST }}
+        run: |
+          if [ -n "$AZURE_VM_HOST" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Azure VM deployment skipped because AZURE_VM_HOST is not configured as a repository variable or secret."
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Execute Remote Deployment via SSH
+        if: steps.azure-config.outputs.configured == 'true'
         uses: appleboy/ssh-action@v1.2.0
         with:
-          host: ${{ vars.AZURE_VM_HOST || secrets.AZURE_VM_HOST || '20.244.48.12' }}
+          host: ${{ vars.AZURE_VM_HOST || secrets.AZURE_VM_HOST }}
           username: ${{ vars.AZURE_VM_USERNAME || secrets.AZURE_VM_USERNAME || 'deploy' }}
           key: ${{ secrets.AZURE_SSH_PRIVATE_KEY }}
           port: ${{ vars.AZURE_SSH_PORT || 22 }}
@@ -67,7 +80,7 @@ jobs:
           script: |
             set -e
             PROJECT_DIR="${{ vars.AZURE_PROJECT_PATH || '/home/deploy/klasio' }}"
-            echo "==> Deploying Klasio isolated stack to Azure VM at $PROJECT_DIR..."
+            echo "==> Deploying the isolated Klasio production stack at $PROJECT_DIR..."
             
             if [ ! -d "$PROJECT_DIR" ]; then
               git clone https://github.com/${{ github.repository }}.git "$PROJECT_DIR"
@@ -78,13 +91,37 @@ jobs:
             git checkout ${{ github.ref_name }}
             git reset --hard origin/${{ github.ref_name }}
 
+            if [ ! -f .env ]; then
+              echo "Production .env is missing at $PROJECT_DIR; refusing deployment."
+              exit 1
+            fi
+            chmod 600 .env
+            export ENVIRONMENT=production
+            export DEBUG=false
+            export APP_NAME="Klasio Biometric Attendance API"
+            export CORS_ORIGINS="https://staging.attendly.institution.edu"
+            export KLASIO_IMAGE_TAG="${{ github.sha }}"
+
             echo "==> Pulling latest image from GHCR..."
-            docker compose -p klasio -f docker-compose.staging.yml --env-file .env.staging pull
+            docker compose -p klasio -f docker-compose.production.yml --env-file .env pull
 
-            echo "==> Launching isolated Klasio Docker Compose stack..."
-            docker compose -p klasio -f docker-compose.staging.yml --env-file .env.staging up -d --remove-orphans
+            echo "==> Launching only Klasio production services..."
+            docker compose -p klasio -f docker-compose.production.yml --env-file .env up -d
 
-            echo "==> Verifying isolated backend health..."
-            sleep 6
-            docker compose -p klasio -f docker-compose.staging.yml ps
-            curl -f http://127.0.0.1:8000/docs > /dev/null && echo "Klasio backend is healthy and responding on port 8000!"
+            echo "==> Verifying Klasio API and local proxy health..."
+            for attempt in $(seq 1 12); do
+              if curl -fsS http://127.0.0.1:8000/health/ready > /dev/null && \
+                 curl -fsS http://127.0.0.1:8001/health/live > /dev/null && \
+                 curl -fsS https://payment-adaptor-pottery-answered.trycloudflare.com/health/live > /dev/null; then
+                echo "Klasio production API, local proxy, and public app endpoint are healthy."
+                docker compose -p klasio -f docker-compose.production.yml --env-file .env ps
+                exit 0
+              fi
+              echo "Health check attempt $attempt/12 failed; waiting 5 seconds..."
+              sleep 5
+            done
+
+            echo "==> Deployment health checks failed; recent service logs follow."
+            docker compose -p klasio -f docker-compose.production.yml --env-file .env ps -a
+            docker compose -p klasio -f docker-compose.production.yml --env-file .env logs --no-color --tail=80 migration api proxy
+            exit 1

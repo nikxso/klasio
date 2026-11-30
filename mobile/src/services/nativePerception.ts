@@ -63,6 +63,35 @@ export async function uploadProfilePhoto(
   return await res.json();
 }
 
+/** Upload a full-resolution photo captured by react-native-vision-camera. */
+export async function uploadProfilePhotoFile(
+  userId: string,
+  photoPath: string,
+  token?: string | null
+): Promise<{ photo_url: string }> {
+  const photoUri = photoPath.startsWith('file://') ? photoPath : `file://${photoPath}`;
+  const form = new FormData();
+  form.append('file', {
+    uri: photoUri,
+    name: 'profile-photo.jpg',
+    type: 'image/jpeg',
+  } as any);
+
+  const res = await fetch(`${API_BASE_URL}/api/v1/users/${userId}/profile-photo`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: form,
+  });
+  if (!res.ok) {
+    const errorBody = await res.text();
+    throw new Error(`Profile photo upload failed (${res.status}): ${errorBody}`);
+  }
+  return await res.json();
+}
+
 /**
  * Get the public/authenticated URL for a user's profile photograph.
  */
