@@ -79,10 +79,10 @@ jobs:
             git pull origin ${{ github.ref_name }}
 
             echo "==> Pulling latest image from GHCR..."
-            docker compose -p klasio -f docker-compose.staging.yml pull
+            docker compose -p klasio -f docker-compose.staging.yml --env-file .env.staging pull
 
             echo "==> Launching isolated Klasio Docker Compose stack..."
-            docker compose -p klasio -f docker-compose.staging.yml up -d --remove-orphans
+            docker compose -p klasio -f docker-compose.staging.yml --env-file .env.staging up -d --remove-orphans
 
             echo "==> Verifying isolated backend health..."
             sleep 6

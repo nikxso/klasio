@@ -4,7 +4,7 @@
 # FastAPI application (non-root), and Nginx reverse proxy with TLS & rate limiting.
 # ==============================================================================
 
-name: attendly_staging
+name: klasio
 
 services:
   # ----------------------------------------------------------------------------
@@ -12,7 +12,7 @@ services:
   # ----------------------------------------------------------------------------
   db:
     image: postgres:16-alpine
-    container_name: attendly_staging_db
+    container_name: klasio_db
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-atten_user}
@@ -39,7 +39,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: attendly_staging_migration
+    container_name: klasio_migration
     restart: "no"
     command: ["alembic", "upgrade", "head"]
     environment:
@@ -60,7 +60,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: attendly_staging_api
+    container_name: klasio_api
     restart: unless-stopped
     command: ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
     environment:
@@ -100,7 +100,7 @@ services:
   # ----------------------------------------------------------------------------
   proxy:
     image: nginx:alpine
-    container_name: attendly_staging_proxy
+    container_name: klasio_proxy
     restart: unless-stopped
     ports:
       - "8001:80"
