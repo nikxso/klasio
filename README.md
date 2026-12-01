@@ -16,7 +16,12 @@ It combines on-device face recognition, mobile attendance management, academic a
 - **Guided face enrollment:** Students register their biometric templates through a guided enrollment experience.
     
 - **Institution-focused architecture:** Academic structures, teaching assignments, institutional access control, and attendance records are part of the platform.
-    
+
+
+   <img width="765" height="1024" alt="Gemini_Generated_Image_cq1yducq1yducq1y" src="https://github.com/user-attachments/assets/a33139f4-bd3f-4c42-a0c2-e0ee7d80735c" />
+    <img width="765" height="1024" alt="Gemini_Generated_Image_yq4fa3yq4fa3yq4f" src="https://github.com/user-attachments/assets/8c68236b-b973-44ec-8441-e51ba154ad53" />
+    <img width="765" height="1024" alt="10525067-397a-4081-b1ed-ae79077a40dd" src="https://github.com/user-attachments/assets/5469df15-cab3-4eac-b677-5270f7bd7552" />
+
 ## Technology stack
 
 Klasio combines mobile development, backend services, database infrastructure, and on-device machine learning.
