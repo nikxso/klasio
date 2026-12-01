@@ -1,3 +1,6 @@
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
+
 from fastapi import FastAPI, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text

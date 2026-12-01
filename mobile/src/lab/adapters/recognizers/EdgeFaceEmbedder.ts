@@ -20,19 +20,11 @@ import type {
   RawFrame,
 } from '../../../perception/contracts';
 import { FaceAligner } from '../aligners/FaceAligner.ts';
-
-function getDirectPerceptionModule(): any {
-  if (typeof (globalThis as any).NativeModules?.DirectPerception !== 'undefined') {
-    return (globalThis as any).NativeModules.DirectPerception;
-  }
-  try {
-    // Metro bundler resolves react-native; Node.js test runner will catch and return null
-    const rn = typeof require !== 'undefined' ? require('react-native') : null;
-    return rn?.NativeModules?.DirectPerception || null;
-  } catch {
-    return null;
-  }
-}
+import {
+  getDirectPerceptionModule,
+  getKlasioPerceptionModule,
+  getRuntimePlatform,
+} from '../../../services/nativePerceptionBridge.ts';
 
 const IS_TEST_ENVIRONMENT =
   typeof process !== 'undefined' &&
@@ -45,7 +37,7 @@ export const EDGEFACE_XS_MANIFEST: ModelManifest = {
   modelVersion: 'gamma_0.6',
   format: 'ONNX',
   fileChecksumSha256: '9206e2eb13a2761d7b5b76e13016d4b9acd3fa3535a9a09939f3adacd139a5ff',
-  fileSizeBytes: 7276467,
+  fileSizeBytes: 7277264,
   inputWidth: 112,
   inputHeight: 112,
   inputChannels: 3,
@@ -68,23 +60,67 @@ export class EdgeFaceEmbedder implements IFaceEmbedder, IFaceRecognizer {
 
   public async initialize(modelPath?: string): Promise<void> {
     this.modelPath = modelPath || 'mobile/src/lab/models/edgeface_xs.onnx';
+    if (!this.isTestFixtureMode && getRuntimePlatform() === 'ios') {
+      const klasio = getKlasioPerceptionModule();
+      if (!klasio || typeof klasio.initialize !== 'function') {
+        throw new Error(
+          '[EdgeFaceEmbedder] Native KlasioPerception module is unavailable on this iOS device. Refusing artificial embedding synthesis in production.'
+        );
+      }
+      await klasio.initialize({});
+    }
     this.isInitialized = true;
   }
 
   public async embedCameraBatch(
-    cameraTag: number,
+    cameraTagOrFrameHandleId: number | string | null,
     faces: Array<{
       box: FaceBoundingBox;
       landmarks?: FacialLandmarks;
       mirrorSourceHorizontally?: boolean;
     }>,
   ): Promise<Float32Array[]> {
+    const platform = getRuntimePlatform();
+    if (platform === 'ios' || typeof cameraTagOrFrameHandleId === 'string') {
+      const klasio = getKlasioPerceptionModule();
+      if (!klasio || typeof klasio.embedFaces !== 'function') {
+        throw new Error('[EdgeFaceEmbedder] Native iOS batched embedFaces is unavailable.');
+      }
+      const handleId =
+        typeof cameraTagOrFrameHandleId === 'string' && cameraTagOrFrameHandleId.length > 0
+          ? cameraTagOrFrameHandleId
+          : null;
+      const response = await klasio.embedFaces(
+        handleId,
+        faces.map((face) => ({
+          box: face.box,
+          landmarks: face.landmarks || null,
+        })),
+      );
+      const rawList = Array.isArray(response) ? response : response?.embeddings;
+      const embeddings = (rawList || []).map((entry: any) => {
+        const vec = Array.isArray(entry) ? entry : entry?.embedding;
+        if (!vec || vec.length !== this.embeddingDimension) {
+          throw new Error(
+            `[EdgeFaceEmbedder] Native iOS batch returned invalid ${vec?.length ?? 0}-D output.`
+          );
+        }
+        return EdgeFaceEmbedder.l2Normalize(new Float32Array(vec));
+      });
+      if (embeddings.length !== faces.length) {
+        throw new Error(
+          `[EdgeFaceEmbedder] Native iOS batch returned ${embeddings.length} vectors for ${faces.length} faces.`
+        );
+      }
+      return embeddings;
+    }
+
     const directPerception = getDirectPerceptionModule();
-    if (!directPerception || typeof directPerception.embedFaces !== 'function') {
+    if (!directPerception || typeof directPerception.embedFaces !== 'function' || cameraTagOrFrameHandleId == null) {
       throw new Error('[EdgeFaceEmbedder] Native batched embedFaces is unavailable.');
     }
     const response = await directPerception.embedFaces(
-      cameraTag,
+      cameraTagOrFrameHandleId,
       faces.map((face) => ({
         box: face.box,
         landmarks: face.landmarks || null,
@@ -135,9 +171,59 @@ export class EdgeFaceEmbedder implements IFaceEmbedder, IFaceRecognizer {
       };
     }
 
-    // Priority 2: Live on-device camera extraction via DirectPerception native module
+    // Priority 2: Live on-device extraction via iOS KlasioPerception or Android DirectPerception
+    const platform = getRuntimePlatform();
     const directPerception = getDirectPerceptionModule();
+    const klasioPerception = getKlasioPerceptionModule();
+
     if (!this.isTestFixtureMode) {
+      if (platform === 'ios') {
+        if (!klasioPerception || typeof klasioPerception.computeEmbeddingFromFrame !== 'function') {
+          throw new Error(
+            '[EdgeFaceEmbedder] Native KlasioPerception module is unavailable on this iOS device. Refusing artificial embedding synthesis in production.'
+          );
+        }
+        try {
+          const frameHandleId =
+            typeof input.frame?.frameId === 'string' && input.frame.frameId.length > 0
+              ? input.frame.frameId
+              : null;
+          const res = await klasioPerception.computeEmbeddingFromFrame(
+            frameHandleId,
+            input.box,
+            input.landmarks || null
+          );
+          if (res?.embedding && res.embedding.length === this.embeddingDimension) {
+            const arr = new Float32Array(res.embedding);
+            const normalizedVector = EdgeFaceEmbedder.l2Normalize(arr);
+            const totalMs = performance.now() - tStart;
+            return {
+              embedding: normalizedVector,
+              rawDimension: this.embeddingDimension,
+              isNormalized: true,
+              manifest: {
+                ...this.manifest,
+                alignmentMode: res.alignmentMode || this.manifest.alignmentMode,
+              },
+              timings: {
+                cropAndAlignmentMs: res.alignmentMs || 0,
+                preprocessingMs: 0,
+                inferenceMs: res.inferenceMs || 0,
+                normalizationMs: 0,
+                totalMs,
+              },
+            };
+          }
+          throw new Error(
+            `[EdgeFaceEmbedder] Native KlasioPerception returned invalid embedding output (expected ${this.embeddingDimension} floats).`
+          );
+        } catch (nativeErr: any) {
+          throw new Error(
+            `[EdgeFaceEmbedder] Native KlasioPerception embedding computation failed: ${nativeErr?.message || nativeErr}`
+          );
+        }
+      }
+
       if (!directPerception || typeof directPerception.computeEmbedding !== 'function') {
         throw new Error(
           '[EdgeFaceEmbedder] Native DirectPerception module is unavailable on this device. Refusing artificial embedding synthesis in production.'

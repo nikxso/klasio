@@ -106,13 +106,15 @@ local.properties
 *.iml
 **/*.iml
 
-# Package outputs & binaries (Never commit compiled APKs or AABs)
+# Package outputs & binaries (Never commit compiled APKs, AABs, or IPAs)
 *.apk
 *.aab
 *.ap_
 *.dex
 *.class
 *.hprof
+*.ipa
+*.xcarchive/
 
 # Keystores & Signing
 *.keystore

@@ -1,0 +1,45 @@
+Klasio
+Copyright 2026 Nikhil Soniya
+Original repository: https://github.com/nikxso/klasio
+
+Klasio is an open-source student attendance monitoring and analytics system.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this software except in compliance with the License.
+You may obtain a copy of the License at:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+---
+
+Third-Party Components and Upstream Notices
+
+Original Klasio source code and documentation in this repository are
+licensed under the Apache License, Version 2.0. However, Klasio uses and
+bundles third-party software packages, fonts, template scaffolding, and
+machine learning model artifacts that are governed by their own separate
+licenses, copyright notices, and attribution or usage terms.
+
+In particular:
+- Mobile project scaffolding and template assets generated via Expo
+  (including mobile/LICENSE and mobile/scripts/reset-project.js) retain
+  their original copyright notice:
+  Copyright (c) 2015-present 650 Industries, Inc. (aka Expo) (MIT License).
+- The bundled Changa One font (mobile/assets/fonts/ChangaOne-Regular.ttf)
+  retains its original copyright and license:
+  Copyright (c) 2011, Eduardo Tunni (http://www.tipo.net.ar), with
+  Reserved Font Name "Changa" (SIL Open Font License 1.1).
+- Bundled ONNX machine learning model files (yunet_2023mar.onnx and
+  edgeface_xs.onnx) and third-party Python, JavaScript/TypeScript,
+  Android, and iOS dependencies are NOT relicensed under Apache-2.0 and
+  remain subject to their respective upstream terms and restrictions.
+
+See THIRD_PARTY_LICENSES.md for the detailed inventory of third-party
+dependencies, model artifacts, license identifiers, and unverified or
+restricted components requiring review prior to commercial redistribution.

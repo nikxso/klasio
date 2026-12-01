@@ -128,6 +128,7 @@ export default function FacultyScanningScreen() {
     primaryHint,
     rosterStats,
     getAccumulatedCandidates,
+    iosFrameProcessor,
   } = useCameraDetection({
     sectionId: params.sectionId,
     subject: params.subject,
@@ -235,6 +236,7 @@ export default function FacultyScanningScreen() {
             isActive={isCameraActive}
             zoom={zoom}
             enableFpsGraph={false}
+            frameProcessor={iosFrameProcessor}
             onError={handleCameraError}
           />
         ) : (

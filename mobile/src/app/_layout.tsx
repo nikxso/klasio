@@ -30,6 +30,8 @@ import {
   subscribeNotificationAlerts,
   AlertNotificationPayload,
 } from '@/services/notificationAlertService';
+import { resolvePerceptionReadiness } from '@/services/nativePerceptionBridge';
+import type { PerceptionReadinessStatus } from '@/perception/contracts';
 
 const PROTECTED_TOP_SEGMENTS = new Set(['(faculty)', '(student)', '(admin)', 'notifications', 'lab']);
 
@@ -58,7 +60,7 @@ function AuthNavigationGuard() {
   return null;
 }
 
-function UnsupportedDeviceScreen() {
+function UnsupportedDeviceScreen({ readiness }: { readiness: PerceptionReadinessStatus }) {
   return (
     <SafeAreaProvider>
       <StatusBar style="dark" />
@@ -67,15 +69,15 @@ function UnsupportedDeviceScreen() {
           <View style={styles.badgeContainer}>
             <Text style={styles.errorBadge}>HARDWARE / RUNTIME GUARD</Text>
           </View>
-          <Text style={styles.errorTitle}>Unsupported Device / Native Module Missing</Text>
+          <Text style={styles.errorTitle}>{readiness.title}</Text>
           <Text style={styles.errorMessage}>
-            Klasio requires the DirectPerception native module (ONNX Runtime, YuNet face detection, and EdgeFace-XS 512-D neural embedding) to run on-device attendance verification.
+            {readiness.subtitle}
           </Text>
           <View style={styles.codeBox}>
-            <Text style={styles.codeText}>NativeModules.DirectPerception is missing.</Text>
+            <Text style={styles.codeText}>{readiness.codeText}</Text>
           </View>
           <Text style={styles.errorDetail}>
-            Please install the standalone release APK or run via a custom development build (npx expo run:android) rather than standard Expo Go.
+            {readiness.detailText}
           </Text>
         </View>
       </View>
@@ -289,11 +291,11 @@ export default function RootLayout() {
     verifyAndRecordUpdateLifecycle().catch(() => {});
   }, []);
 
-  // Startup check: require DirectPerception native perception module on Android
-  const isDirectPerceptionMissing = Platform.OS === 'android' && !NativeModules.DirectPerception;
+  // Startup check: verify native perception runtime readiness cleanly on Android and iOS
+  const readiness = resolvePerceptionReadiness();
 
-  if (isDirectPerceptionMissing) {
-    return <UnsupportedDeviceScreen />;
+  if (!readiness.ready) {
+    return <UnsupportedDeviceScreen readiness={readiness} />;
   }
 
   if (!fontsLoaded) {

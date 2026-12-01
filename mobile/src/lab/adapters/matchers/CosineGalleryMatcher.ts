@@ -1,3 +1,6 @@
+// Copyright 2026 Nikhil Soniya
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Cosine Gallery Matcher Implementation (Step F)
  * Feature: Isolated ML Laboratory / Perception Spike

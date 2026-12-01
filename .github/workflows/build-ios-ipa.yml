@@ -1,0 +1,315 @@
+name: Build iOS Unsigned IPA (Sideloadly)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch, tag, or commit SHA to build (leave blank for selected workflow branch)'
+        required: false
+        default: ''
+        type: string
+      configuration:
+        description: 'Xcode build configuration (Release produces standalone IPA with embedded JS bundle)'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+      apiUrl:
+        description: 'Backend Server URL (non-loopback HTTPS URL required for Release builds)'
+        required: false
+        default: 'https://payment-adaptor-pottery-answered.trycloudflare.com'
+        type: string
+
+concurrency:
+  group: build-ios-ipa-${{ inputs.branch || github.ref }}-${{ inputs.configuration }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned iOS Device IPA (${{ inputs.configuration }})
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+
+      - name: Select and verify Xcode 16 toolchain
+        id: xcode
+        run: |
+          set -euo pipefail
+          SELECTED_XCODE=""
+          for candidate in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.app; do
+            if [[ -d "$candidate" ]]; then
+              SELECTED_XCODE="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$SELECTED_XCODE" ]]; then
+            SELECTED_XCODE="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -n "$SELECTED_XCODE" ]]; then
+            sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+          fi
+
+          echo "Developer dir: $(xcode-select -p)"
+          xcodebuild -version
+          XCODE_VER="$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g; s/ *$//')"
+          IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK version: $IOS_SDK_VER"
+          swift --version
+          pod --version
+
+          echo "xcode_version=$XCODE_VER" >> "$GITHUB_OUTPUT"
+          echo "ios_sdk_version=$IOS_SDK_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Validate Release API URL and ONNX model sources
+        working-directory: mobile
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration }}
+          EXPO_PUBLIC_API_URL: ${{ inputs.apiUrl || vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://payment-adaptor-pottery-answered.trycloudflare.com' }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_CONFIG" == "Release" ]]; then
+            if [[ -z "$EXPO_PUBLIC_API_URL" || "$EXPO_PUBLIC_API_URL" == *"127.0.0.1"* || "$EXPO_PUBLIC_API_URL" == *"localhost"* ]]; then
+              echo "FAIL: EXPO_PUBLIC_API_URL must be a non-loopback URL for Release builds (got '$EXPO_PUBLIC_API_URL')." >&2
+              exit 1
+            fi
+          fi
+          echo "Using EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL"
+
+          echo "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  src/lab/models/yunet_2023mar.onnx" | shasum -a 256 -c -
+          echo "9206e2eb13a2761d7b5b76e13016d4b9acd3fa3535a9a09939f3adacd139a5ff  src/lab/models/edgeface_xs.onnx" | shasum -a 256 -c -
+
+      - name: Install Mobile Dependencies (npm ci)
+        working-directory: mobile
+        run: npm ci
+
+      - name: Run Expo CNG Prebuild for iOS
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          npx expo prebuild --platform ios --no-install
+          NODE_BIN="$(command -v node)"
+          echo "export NODE_BINARY=\"$NODE_BIN\"" > ios/.xcode.env.local
+          echo "Configured ios/.xcode.env.local with NODE_BINARY=$NODE_BIN"
+          npx expo-modules-autolinking resolve --platform apple --json | grep -E '"klasio-perception"|"KlasioPerception"' || {
+            echo "FAIL: klasio-perception was not detected by expo-modules-autolinking" >&2
+            exit 1
+          }
+
+      - name: Cache CocoaPods Downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json', 'mobile/modules/klasio-perception/ios/KlasioPerception.podspec', 'mobile/plugins/withDirectPerception.js') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-
+
+      - name: Install CocoaPods Dependencies
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
+          pod install --repo-update
+          grep -q '^\$VCEnableFrameProcessors=true' Podfile
+          grep -q 'KlasioPerception' Podfile.lock
+          grep -q 'onnxruntime-objc (1.20.0)' Podfile.lock
+          grep -q 'VisionCamera' Podfile.lock
+          test -f Klasio/yunet_2023mar.onnx
+          test -f Klasio/edgeface_xs.onnx
+
+      - name: Archive Unsigned iOS Device App (iphoneos arm64)
+        working-directory: mobile/ios
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration }}
+          EXPO_PUBLIC_API_URL: ${{ inputs.apiUrl || vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://payment-adaptor-pottery-answered.trycloudflare.com' }}
+        run: |
+          set -euo pipefail
+          BUILD_ROOT="${RUNNER_TEMP}/klasio-ios-build"
+          mkdir -p "$BUILD_ROOT"
+          ARCHIVE_PATH="$BUILD_ROOT/Klasio.xcarchive"
+          DERIVED_DATA="$BUILD_ROOT/DerivedData"
+          LOG_PATH="$BUILD_ROOT/xcodebuild-archive.log"
+
+          set +o pipefail
+          xcodebuild archive \
+            -workspace Klasio.xcworkspace \
+            -scheme Klasio \
+            -configuration "$BUILD_CONFIG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            -derivedDataPath "$DERIVED_DATA" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            EXPANDED_CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            PROVISIONING_PROFILE= \
+            2>&1 | tee "$LOG_PATH"
+          XCODE_EXIT=${PIPESTATUS[0]}
+          set -o pipefail
+
+          if [[ "$XCODE_EXIT" -ne 0 ]]; then
+            echo "::error::xcodebuild archive failed with exit code $XCODE_EXIT. Last 80 lines of log:"
+            tail -n 80 "$LOG_PATH"
+            exit "$XCODE_EXIT"
+          fi
+
+          if [[ ! -d "$ARCHIVE_PATH/Products/Applications/Klasio.app" ]]; then
+            echo "::error::Archive succeeded but Klasio.app was not produced at $ARCHIVE_PATH/Products/Applications/Klasio.app"
+            exit 1
+          fi
+
+      - name: Package Unsigned IPA (Payload/Klasio.app)
+        id: package
+        run: |
+          set -euo pipefail
+          BUILD_ROOT="${RUNNER_TEMP}/klasio-ios-build"
+          ARCHIVE_APP="$BUILD_ROOT/Klasio.xcarchive/Products/Applications/Klasio.app"
+          STAGE_DIR="$BUILD_ROOT/ipa-stage"
+          ARTIFACT_DIR="$BUILD_ROOT/artifacts"
+          IPA_NAME="Klasio-iOS-unsigned.ipa"
+          IPA_PATH="$ARTIFACT_DIR/$IPA_NAME"
+
+          rm -rf "$STAGE_DIR" "$ARTIFACT_DIR"
+          mkdir -p "$STAGE_DIR/Payload" "$ARTIFACT_DIR"
+
+          ditto "$ARCHIVE_APP" "$STAGE_DIR/Payload/Klasio.app"
+          find "$STAGE_DIR/Payload" -name '.DS_Store' -delete
+
+          (
+            cd "$STAGE_DIR"
+            zip -qry "$IPA_PATH" Payload
+          )
+
+          IPA_SHA256="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          IPA_SIZE_BYTES="$(stat -f%z "$IPA_PATH")"
+          IPA_SIZE_MB="$(awk -v b="$IPA_SIZE_BYTES" 'BEGIN { printf "%.2f MB", b / 1048576 }')"
+          echo "${IPA_SHA256}  ${IPA_NAME}" > "$ARTIFACT_DIR/${IPA_NAME}.sha256"
+
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          echo "artifact_dir=$ARTIFACT_DIR" >> "$GITHUB_OUTPUT"
+          echo "ipa_sha256=$IPA_SHA256" >> "$GITHUB_OUTPUT"
+          echo "ipa_size_bytes=$IPA_SIZE_BYTES" >> "$GITHUB_OUTPUT"
+          echo "ipa_size_human=$IPA_SIZE_MB" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Unsigned iOS IPA Structure & Embedded Assets
+        env:
+          EXPECTED_BUNDLE_ID: com.klasio.app
+          EXPECTED_MIN_IOS: "16.4"
+          EXPECTED_CONFIG: ${{ inputs.configuration }}
+          PODS_FRAMEWORKS_SCRIPT: mobile/ios/Pods/Target Support Files/Pods-Klasio/Pods-Klasio-frameworks.sh
+        run: |
+          set -euo pipefail
+          chmod +x mobile/scripts/verify-ios-ipa.sh
+          mobile/scripts/verify-ios-ipa.sh "${{ steps.package.outputs.ipa_path }}"
+
+      - name: Generate Build Metadata
+        id: metadata
+        env:
+          ARTIFACT_DIR: ${{ steps.package.outputs.artifact_dir }}
+          IPA_SHA256: ${{ steps.package.outputs.ipa_sha256 }}
+          IPA_SIZE_BYTES: ${{ steps.package.outputs.ipa_size_bytes }}
+          IPA_SIZE_HUMAN: ${{ steps.package.outputs.ipa_size_human }}
+          XCODE_VERSION: ${{ steps.xcode.outputs.xcode_version }}
+          IOS_SDK_VERSION: ${{ steps.xcode.outputs.ios_sdk_version }}
+          BUILD_CONFIG: ${{ inputs.configuration }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          BUILD_TS="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          BRANCH_NAME="${INPUT_BRANCH:-${GITHUB_REF_NAME}}"
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const meta = {
+              appName: "Klasio",
+              bundleIdentifier: "com.klasio.app",
+              ipaFileName: "Klasio-iOS-unsigned.ipa",
+              sha256: process.env.IPA_SHA256,
+              ipaSizeBytes: Number(process.env.IPA_SIZE_BYTES),
+              ipaSizeHuman: process.env.IPA_SIZE_HUMAN,
+              commitSha: process.env.COMMIT_SHA,
+              branch: process.env.BRANCH_NAME,
+              buildTimestampUtc: process.env.BUILD_TS,
+              runnerImage: "macos-15",
+              xcodeVersion: process.env.XCODE_VERSION,
+              iosSdkVersion: process.env.IOS_SDK_VERSION,
+              iosDeploymentTarget: "16.4",
+              buildConfiguration: process.env.BUILD_CONFIG,
+              sdk: "iphoneos",
+              architecture: "arm64",
+              signingState: "unsigned-unprovisioned-for-sideloadly",
+              onnxRuntimeVersion: "1.20.0",
+              models: {
+                "yunet_2023mar.onnx": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+                "edgeface_xs.onnx": "9206e2eb13a2761d7b5b76e13016d4b9acd3fa3535a9a09939f3adacd139a5ff"
+              }
+            };
+            fs.writeFileSync(
+              path.join(process.env.ARTIFACT_DIR, "build-metadata.json"),
+              JSON.stringify(meta, null, 2) + "\n"
+            );
+          '
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_ts=$BUILD_TS" >> "$GITHUB_OUTPUT"
+          cat "$ARTIFACT_DIR/build-metadata.json"
+
+      - name: Upload Unsigned iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klasio-iOS-unsigned-ipa
+          path: |
+            ${{ steps.package.outputs.artifact_dir }}/Klasio-iOS-unsigned.ipa
+            ${{ steps.package.outputs.artifact_dir }}/Klasio-iOS-unsigned.ipa.sha256
+            ${{ steps.package.outputs.artifact_dir }}/build-metadata.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Xcode Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klasio-iOS-build-log-failed
+          path: ${{ runner.temp }}/klasio-ios-build/xcodebuild-archive.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish Build Summary
+        if: success()
+        run: |
+          cat << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ## Klasio iOS Unsigned IPA Build Summary
+
+          - **Artifact**: `Klasio-iOS-unsigned-ipa` (`Klasio-iOS-unsigned.ipa`)
+          - **Bundle Identifier**: `com.klasio.app`
+          - **Configuration / SDK / Arch**: `${{ inputs.configuration }}` / `iphoneos` / `arm64`
+          - **Deployment Target**: `iOS 16.4`
+          - **Xcode**: `${{ steps.xcode.outputs.xcode_version }}` (iOS SDK `${{ steps.xcode.outputs.ios_sdk_version }}`)
+          - **Commit SHA**: `${{ steps.metadata.outputs.commit_sha }}`
+          - **Timestamp (UTC)**: `${{ steps.metadata.outputs.build_ts }}`
+          - **IPA Size**: `${{ steps.package.outputs.ipa_size_human }}` (`${{ steps.package.outputs.ipa_size_bytes }}` bytes)
+          - **SHA-256**: `${{ steps.package.outputs.ipa_sha256 }}`
+
+          > Note: CI verifies archive integrity, Mach-O `arm64` device slice, `Info.plist`, ONNX model checksums, embedded JS bundle, and dylib references. Physical iPhone runtime execution is only verified after signing and installing via **Sideloadly**.
+          EOF

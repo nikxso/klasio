@@ -10,8 +10,6 @@ import {
   Alert,
   Animated,
   PanResponder,
-  Platform,
-  ToastAndroid,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import {
@@ -33,6 +31,7 @@ import {
 } from 'lucide-react-native';
 
 import { Screen, Card, Chip, SectionTitle, Sheet, Button, SkeletonList } from '@/components/ui/kit';
+import { triggerNotificationAlert } from '@/services/notificationAlertService';
 import { Colors, Radii } from '@/theme/tokens';
 import { SessionStore } from '@/storage/sessionStore';
 import {
@@ -196,9 +195,11 @@ export default function NotificationCenterScreen() {
     try {
       await NotificationRepository.deleteNotification(notificationId);
       setNotifications((prev) => prev.filter((n) => n.id !== notificationId));
-      if (Platform.OS === 'android') {
-        ToastAndroid.show('Notification deleted', ToastAndroid.SHORT);
-      }
+      triggerNotificationAlert({
+        title: 'Notification deleted',
+        message: 'Removed from your device inbox.',
+        silent: true,
+      });
     } catch (e) {
       Alert.alert('Error', 'Failed to delete notification.');
     }
@@ -217,9 +218,11 @@ export default function NotificationCenterScreen() {
             try {
               await NotificationRepository.clearAllNotifications(userId);
               setNotifications([]);
-              if (Platform.OS === 'android') {
-                ToastAndroid.show('All notifications cleared', ToastAndroid.SHORT);
-              }
+              triggerNotificationAlert({
+                title: 'Notifications cleared',
+                message: 'All cached notifications were removed.',
+                silent: true,
+              });
             } catch (e) {
               Alert.alert('Error', 'Failed to clear notifications.');
             }

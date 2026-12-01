@@ -42,6 +42,8 @@ example
 /ios/
 ios/
 **/ios/
+!/modules/klasio-perception/ios/
+!modules/klasio-perception/ios/**
 /android/
 android/
 !/native/android/

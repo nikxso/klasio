@@ -1,0 +1,9 @@
+{
+  "name": "klasio-perception",
+  "version": "1.0.0",
+  "description": "Native iOS YuNet + EdgeFace-XS ONNX Runtime perception, VisionCamera frame processor plugin, and optional TrueDepth capture module for Klasio.",
+  "license": "Apache-2.0",
+  "author": "Klasio",
+  "homepage": "https://klasio.app",
+  "platforms": ["apple"]
+}

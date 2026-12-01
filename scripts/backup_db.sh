@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
 # ==============================================================================
 # Attendly - Database Backup Script
 # Creates a timestamped, compressed custom-format PostgreSQL backup

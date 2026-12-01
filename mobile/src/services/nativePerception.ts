@@ -1,39 +1,31 @@
-import { NativeModules, Platform } from 'react-native';
 import { API_BASE_URL } from '../config/api';
+import type { CapturePhotoResult } from '../perception/contracts';
+import {
+  capturePhotoFromCameraViaBridge,
+  getPerceptionCapabilities,
+  resolvePerceptionReadiness,
+  saveReportFileViaBridge,
+} from './nativePerceptionBridge';
 
-const { DirectPerception } = NativeModules;
-
-export interface CapturePhotoResult {
-  success: boolean;
-  base64: string;
-  width: number;
-  height: number;
-  sizeBytes: number;
-}
+export type { CapturePhotoResult };
+export { getPerceptionCapabilities, resolvePerceptionReadiness };
 
 /**
- * Save report content (e.g. CSV or TXT) to device storage (Downloads/Klasio) and prompt share sheet.
+ * Save report content (e.g. CSV or TXT) to device storage and present the native share sheet.
  */
 export async function saveReportFile(
   fileName: string,
   content: string,
   mimeType: string = 'text/csv'
 ): Promise<string> {
-  if (Platform.OS === 'android' && DirectPerception?.saveReportFile) {
-    return await DirectPerception.saveReportFile(fileName, content, mimeType);
-  }
-  console.log('[NativePerception] Fallback mock saving report:', fileName);
-  return `mock://${fileName}`;
+  return await saveReportFileViaBridge(fileName, content, mimeType);
 }
 
 /**
- * Capture a cropped/centered profile photo directly from the active CameraView in memory.
+ * Capture a cropped/centered profile photo directly from the active camera session in memory.
  */
 export async function capturePhotoFromCamera(viewTag: number): Promise<CapturePhotoResult> {
-  if (Platform.OS === 'android' && DirectPerception?.capturePhotoFromCamera) {
-    return await DirectPerception.capturePhotoFromCamera(viewTag);
-  }
-  throw new Error('Camera capture native module is only available on Android native build.');
+  return await capturePhotoFromCameraViaBridge(viewTag);
 }
 
 /**

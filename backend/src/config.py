@@ -1,3 +1,6 @@
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
+
 from functools import lru_cache
 from typing import Optional, Union
 from pydantic import model_validator, field_validator

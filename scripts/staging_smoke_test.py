@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
+
 """
 Attendly Staging Smoke Test Suite
 Executes end-to-end operational and security validation against the running staging proxy.

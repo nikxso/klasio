@@ -1,3 +1,5 @@
+-- Copyright 2026 Nikhil Soniya
+-- SPDX-License-Identifier: Apache-2.0
 -- =============================================================================
 -- Klasio (Attendly) Mobile Offline-First SQLite Schema
 -- Database: atten_offline.db

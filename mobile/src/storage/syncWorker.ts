@@ -1,3 +1,6 @@
+// Copyright 2026 Nikhil Soniya
+// SPDX-License-Identifier: Apache-2.0
+
 export interface SyncQueueRow {
   queueId: number;
   clientSessionUuid: string;

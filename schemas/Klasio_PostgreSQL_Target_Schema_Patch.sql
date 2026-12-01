@@ -1,3 +1,5 @@
+-- Copyright 2026 Nikhil Soniya
+-- SPDX-License-Identifier: Apache-2.0
 -- =============================================================================
 -- KLASIO - PostgreSQL target-schema design patch (single-institution deployment)
 -- =============================================================================

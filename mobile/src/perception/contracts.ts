@@ -769,3 +769,195 @@ export interface SubmitAmendmentPayload {
   amendmentReason: string;
 }
 
+// ============================================================================
+// SECTION 15 — CROSS-PLATFORM NATIVE PERCEPTION & CAPABILITY CONTRACTS
+// ============================================================================
+
+export type PerceptionPlatform = 'android' | 'ios' | string;
+
+export type PerceptionRuntimeBackend =
+  | 'direct_perception_view_tag'
+  | 'klasio_perception_frame_processor'
+  | 'unavailable';
+
+export type NativePerceptionErrorCode =
+  | 'UNSUPPORTED_PLATFORM'
+  | 'NATIVE_MODULE_MISSING'
+  | 'MODEL_MISSING'
+  | 'MODEL_CHECKSUM_MISMATCH'
+  | 'MODEL_INIT_FAILED'
+  | 'SESSION_NOT_INITIALIZED'
+  | 'INVALID_FRAME'
+  | 'INVALID_LANDMARKS'
+  | 'INFERENCE_FAILED'
+  | 'INVALID_EMBEDDING'
+  | 'CAMERA_UNAVAILABLE'
+  | 'TRUEDEPTH_UNAVAILABLE'
+  | 'PERMISSION_DENIED'
+  | 'EXPORT_FAILED';
+
+/**
+ * Explicitly documents landmark naming conventions across runtimes:
+ * - 'anatomical_klasio_kotlin': DirectPerceptionModule.kt / DirectOnDeviceDetector.ts treat
+ *   YuNet kps[0] (image-left eye) as 'rightEye' (subject's anatomical right) and kps[1] as 'leftEye'.
+ * - 'image_space': FaceAligner.ts / Python lab treat kps[0] (image-left eye, x ~= 38.2946/112) as 'leftEye'.
+ */
+export type LandmarkNamingConvention = 'anatomical_klasio_kotlin' | 'image_space';
+
+export interface CanonicalModelArtifactSpec {
+  readonly fileName: string;
+  readonly modelName: string;
+  readonly modelVersion: string;
+  readonly sha256: string;
+  readonly fileSizeBytes: number;
+}
+
+export const CANONICAL_MODEL_ARTIFACTS: {
+  readonly yunet: CanonicalModelArtifactSpec;
+  readonly edgefaceXs: CanonicalModelArtifactSpec;
+} = {
+  yunet: {
+    fileName: 'yunet_2023mar.onnx',
+    modelName: 'YuNet',
+    modelVersion: '2023mar',
+    sha256: '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4',
+    fileSizeBytes: 232589,
+  },
+  edgefaceXs: {
+    fileName: 'edgeface_xs.onnx',
+    modelName: 'EdgeFace-XS',
+    modelVersion: 'gamma_0.6',
+    sha256: '9206e2eb13a2761d7b5b76e13016d4b9acd3fa3535a9a09939f3adacd139a5ff',
+    fileSizeBytes: 7277264,
+  },
+};
+
+export interface NativeRuntimeModelInfo {
+  modelName: string;
+  modelVersion: string;
+  sha256: string;
+  fileSizeBytes: number;
+  executionProvider: string;
+  verified: boolean;
+}
+
+export interface TrueDepthCapabilities {
+  supported: boolean;
+  availableForFrontCamera: boolean;
+  active: boolean;
+  arKitFaceTrackingSupported: boolean;
+  depthDataOutputSupported: boolean;
+  depthDataFormatsCount: number;
+  rgbFallbackReason?: string;
+}
+
+export interface TrueDepthQualitySignals {
+  hasDepth: boolean;
+  rgbDepthTimestampDeltaMs?: number | null;
+  depthValidRatio: number;
+  faceDistanceCm: number | null;
+  distanceInRange: boolean;
+  yawDegrees: number | null;
+  pitchDegrees: number | null;
+  rollDegrees: number | null;
+  frontalPoseOk: boolean;
+  depthConsistencyOk: boolean;
+  guidanceCode:
+    | 'READY'
+    | 'NO_DEPTH'
+    | 'TOO_CLOSE'
+    | 'TOO_FAR'
+    | 'TURN_CENTER'
+    | 'RGB_FALLBACK';
+  guidanceMessage: string;
+}
+
+export interface FrameTransformMetadata {
+  frameId: string;
+  timestampMs: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  orientedWidth: number;
+  orientedHeight: number;
+  orientationDegrees: 0 | 90 | 180 | 270;
+  isMirrored: boolean;
+  coordinateSpace: 'normalized_upright';
+}
+
+export interface PerceptionCapabilities {
+  platform: PerceptionPlatform;
+  backend: PerceptionRuntimeBackend;
+  moduleAvailable: boolean;
+  ready: boolean;
+  frameProcessorAvailable: boolean;
+  executionProviders: string[];
+  supportsBatchEmbedding: boolean;
+  supportsFrameHandleCache: boolean;
+  supportsFileReportExport: boolean;
+  trueDepth: TrueDepthCapabilities;
+  models: {
+    detector?: NativeRuntimeModelInfo;
+    recognizer?: NativeRuntimeModelInfo;
+  };
+  reason?: string;
+}
+
+export interface PerceptionReadinessStatus {
+  ready: boolean;
+  platform: PerceptionPlatform;
+  backend: PerceptionRuntimeBackend;
+  missingReason?: NativePerceptionErrorCode;
+  title: string;
+  subtitle: string;
+  codeText: string;
+  detailText: string;
+  remediationSteps: string[];
+}
+
+export interface CapturePhotoResult {
+  success: boolean;
+  base64: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
+
+export interface NativeDetectedFacePayload {
+  faceId: string;
+  box: FaceBoundingBox;
+  confidence: number;
+  landmarks?: {
+    rightEye: Point2D;
+    leftEye: Point2D;
+    noseTip: Point2D;
+    mouthRight?: Point2D;
+    mouthLeft?: Point2D;
+    rightMouth?: Point2D;
+    leftMouth?: Point2D;
+  };
+  embedding?: number[];
+  alignmentMode?: FaceAlignmentMode;
+  qualityScore?: number;
+}
+
+export interface NativeFrameProcessResult {
+  frameId: string;
+  frameHandleId?: string;
+  timestampMs: number;
+  width: number;
+  height: number;
+  logicalInputSize?: number;
+  tensorInputSize?: number;
+  inferenceMs?: number;
+  alignmentMs?: number;
+  embeddingMs?: number;
+  faces: NativeDetectedFacePayload[];
+  transform?: FrameTransformMetadata;
+}
+
+export interface IPerceptionBridgeAdapter {
+  getCapabilities(): Promise<PerceptionCapabilities>;
+  saveReportFile(fileName: string, content: string, mimeType?: string): Promise<string>;
+  capturePhotoFromCamera(viewTag?: number): Promise<CapturePhotoResult>;
+}
+

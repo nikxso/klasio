@@ -1,3 +1,6 @@
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
+
 """Role and authorization scoping dependency guards implementing Institutional Access Control v1."""
 
 from datetime import datetime, timezone

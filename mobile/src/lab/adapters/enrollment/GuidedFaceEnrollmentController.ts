@@ -1,3 +1,6 @@
+// Copyright 2026 Nikhil Soniya
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Guided Face Enrollment Controller Implementation (Step H)
  * Feature: Isolated ML Laboratory / Guided Face Enrollment

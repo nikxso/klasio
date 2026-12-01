@@ -1,5 +1,5 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
-import { Alert, findNodeHandle } from 'react-native';
+import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import { Alert, Platform, findNodeHandle } from 'react-native';
 import { Camera } from 'react-native-vision-camera';
 
 import { API_BASE_URL } from '@/config/api';
@@ -17,6 +17,7 @@ import type {
   FaceDetectionResult,
   StudentEnrollmentContext,
   EnrollmentGuidanceState,
+  TrueDepthQualitySignals,
 } from '@/perception/contracts';
 import { float32ArrayToBase64, GallerySyncService } from '@/perception/gallerySync';
 import {
@@ -24,6 +25,21 @@ import {
   uploadProfilePhoto,
   uploadProfilePhotoFile,
 } from '@/services/nativePerception';
+import {
+  useIosPerceptionFrameProcessor,
+  type IosNativeFramePayload,
+} from '@/hooks/useIosPerceptionFrameProcessor';
+import {
+  DEFAULT_TRUEDEPTH_MAX_SYNC_DELTA_MS,
+  evaluateTrueDepthEnrollmentGate,
+  normalizeTrueDepthSignals,
+  probeTrueDepthCapabilitiesSync,
+  shouldUseTrueDepthCameraSession,
+} from '@/services/trueDepthService';
+import type {
+  TrueDepthFrameEventPayload,
+  TrueDepthSessionErrorEvent,
+} from '@/components/TrueDepthEnrollmentView';
 
 export type EnrollmentStatus = 'READY' | 'GUIDING' | 'UPLOADING' | 'SUCCESS' | 'FAILURE';
 
@@ -35,6 +51,7 @@ export interface UseFaceEnrollmentOptions {
   teachingAssignmentId?: string;
   isFacultyAssisted?: boolean;
   cameraFacing?: 'front' | 'back';
+  enableTrueDepthIfSupported?: boolean;
   onCompleted?: () => void;
 }
 
@@ -47,6 +64,7 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     teachingAssignmentId,
     isFacultyAssisted = false,
     cameraFacing = 'front',
+    enableTrueDepthIfSupported = true,
     onCompleted,
   } = options;
 
@@ -58,15 +76,64 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [enrollmentComplete, setEnrollmentComplete] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [trueDepthSignals, setTrueDepthSignals] = useState<TrueDepthQualitySignals | null>(null);
+  const [trueDepthFallbackReason, setTrueDepthFallbackReason] = useState<string | null>(null);
+
+  const trueDepthCaps = useMemo(() => probeTrueDepthCapabilitiesSync(), []);
+  const useTrueDepth = shouldUseTrueDepthCameraSession({
+    cameraFacing,
+    isEnrollmentOrVerify: true,
+    trueDepthCaps,
+    userOptIn: enableTrueDepthIfSupported,
+    runtimeFallbackTriggered: Boolean(trueDepthFallbackReason),
+  });
 
   const cameraRef = useRef<Camera>(null);
   const cameraFacingRef = useRef<'front' | 'back'>(cameraFacing);
+  const useTrueDepthRef = useRef<boolean>(useTrueDepth);
+  useTrueDepthRef.current = useTrueDepth;
+  const latestTrueDepthSignalsRef = useRef<TrueDepthQualitySignals | null>(null);
+  const latestTrueDepthReceivedAtMsRef = useRef<number | null>(null);
   const embedderRef = useRef<EdgeFaceEmbedder>(new EdgeFaceEmbedder());
   const detectorRef = useRef<DirectOnDeviceDetector>(new DirectOnDeviceDetector(null, 0.40));
   const controllerRef = useRef<GuidedFaceEnrollmentController | null>(null);
   const qualityGateRef = useRef<FaceQualityGate>(new FaceQualityGate());
   const frontalPhotoRef = useRef<string | null>(null);
   const frontalPhotoBase64Ref = useRef<string | null>(null);
+
+  const handleIosFrameDetected = useCallback((payload: IosNativeFramePayload) => {
+    detectorRef.current.ingestIosFramePayload(payload);
+  }, []);
+
+  const { frameProcessor: iosFrameProcessor } = useIosPerceptionFrameProcessor({
+    enabled: Platform.OS === 'ios' && status === 'GUIDING' && !useTrueDepth,
+    minIntervalMs: 120,
+    minConfidence: 0.40,
+    inputSize: 640,
+    onFrameDetected: handleIosFrameDetected,
+  });
+
+  const onTrueDepthFrame = useCallback((event: TrueDepthFrameEventPayload) => {
+    const native = event?.nativeEvent;
+    if (!native) return;
+    detectorRef.current.ingestIosFramePayload(native);
+    const normalized = normalizeTrueDepthSignals(native.trueDepthSignals);
+    latestTrueDepthSignalsRef.current = normalized;
+    latestTrueDepthReceivedAtMsRef.current = Date.now();
+    setTrueDepthSignals(normalized);
+  }, []);
+
+  const onTrueDepthSessionError = useCallback((event: TrueDepthSessionErrorEvent) => {
+    const msg = event?.nativeEvent?.message || 'TrueDepth camera unavailable; using RGB fallback.';
+    console.warn('[FaceEnrollment] TrueDepth fallback to RGB:', msg);
+    useTrueDepthRef.current = false;
+    detectorRef.current.clearIosFrameBuffer();
+    latestTrueDepthSignalsRef.current = null;
+    latestTrueDepthReceivedAtMsRef.current = null;
+    latestTrueDepthReceivedAtMsRef.current = null;
+    setTrueDepthSignals(null);
+    setTrueDepthFallbackReason(msg);
+  }, []);
 
   useEffect(() => {
     cameraFacingRef.current = cameraFacing;
@@ -85,6 +152,9 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     loopActiveRef.current = false;
     inFlightRef.current = false;
     photoStableStartMsRef.current = null;
+    latestTrueDepthSignalsRef.current = null;
+    latestTrueDepthReceivedAtMsRef.current = null;
+    detectorRef.current.clearIosFrameBuffer();
     if (loopTimerRef.current) {
       clearTimeout(loopTimerRef.current);
       loopTimerRef.current = null;
@@ -245,13 +315,16 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     inFlightRef.current = true;
     try {
       const now = Date.now();
-      const nodeHandle = cameraRef.current ? findNodeHandle(cameraRef.current) : null;
-      if (nodeHandle) {
-        detectorRef.current.setCameraTag(nodeHandle);
+      const isIos = Platform.OS === 'ios';
+      const nodeHandle = !isIos && cameraRef.current ? findNodeHandle(cameraRef.current) : null;
+      if (!isIos) {
+        if (nodeHandle) {
+          detectorRef.current.setCameraTag(nodeHandle);
+        }
+        // VisionCamera mirrors the front preview by default. Undo that for pose
+        // estimation and canonical face alignment; leave rear camera frames alone.
+        detectorRef.current.setMirrorInputHorizontally(cameraFacingRef.current === 'front');
       }
-      // VisionCamera mirrors the front preview by default. Undo that for pose
-      // estimation and canonical face alignment; leave rear camera frames alone.
-      detectorRef.current.setMirrorInputHorizontally(cameraFacingRef.current === 'front');
 
       const rawFrame: RawFrame = {
         width: 640,
@@ -259,7 +332,7 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         format: 'rgba',
         timestampMs: now,
         captureTimestampMs: now,
-        data: '',
+        data: isIos ? 'ios_frame_handle' : '',
         rotationDegrees: 0,
         cameraTag: nodeHandle,
       };
@@ -267,9 +340,15 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
       let liveDetections: FaceDetectionResult[] = [];
       try {
         const detResult = await detectorRef.current.detectFacesDetailed(rawFrame);
+        if (isIos && detResult.skippedDuplicateFrame) {
+          return;
+        }
         if (detResult.sourceFrameWidth && detResult.sourceFrameHeight) {
           rawFrame.width = detResult.sourceFrameWidth;
           rawFrame.height = detResult.sourceFrameHeight;
+        }
+        if (detResult.frameHandleId) {
+          rawFrame.frameId = detResult.frameHandleId;
         }
         liveDetections = detResult.results || [];
       } catch {
@@ -277,6 +356,22 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
       }
 
       if (photoPhaseRef.current === 'EMBEDDINGS') {
+        if (isIos && useTrueDepthRef.current && liveDetections.length === 1) {
+          const signalAgeMs =
+            latestTrueDepthReceivedAtMsRef.current != null
+              ? now - latestTrueDepthReceivedAtMsRef.current
+              : undefined;
+          const tdGate = evaluateTrueDepthEnrollmentGate(
+            latestTrueDepthSignalsRef.current,
+            DEFAULT_TRUEDEPTH_MAX_SYNC_DELTA_MS,
+            signalAgeMs
+          );
+          if (!tdGate.allowCapture && tdGate.guidanceState && tdGate.message) {
+            setGuidanceState(tdGate.guidanceState);
+            setGuidanceMessage(tdGate.message);
+            return;
+          }
+        }
         const nextState = await controllerRef.current.processFrame(rawFrame, liveDetections, now);
         setGuidanceState(nextState);
         setGuidanceMessage(controllerRef.current.state?.guidanceMessage || '');
@@ -387,7 +482,26 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
               setGuidanceMessage('Capturing profile photo...');
               cancelLoop();
 
-              if (nodeHandle) {
+              if (Platform.OS === 'ios') {
+                if (!useTrueDepthRef.current) {
+                  try {
+                    const photo = await cameraRef.current?.takePhoto({ flash: 'off' });
+                    if (photo?.path) {
+                      frontalPhotoRef.current = photo.path;
+                    }
+                  } catch (snapErr) {
+                    console.warn('[FaceEnrollment] Profile snap capture warning:', snapErr);
+                  }
+                }
+                try {
+                  const fallbackPhoto = await capturePhotoFromCamera(0);
+                  if (fallbackPhoto.success && fallbackPhoto.base64) {
+                    frontalPhotoBase64Ref.current = fallbackPhoto.base64;
+                  }
+                } catch (fallbackErr) {
+                  console.warn('[FaceEnrollment] Native iOS frame photo capture failed:', fallbackErr);
+                }
+              } else if (nodeHandle) {
                 try {
                   const photo = await cameraRef.current?.takePhoto({ flash: 'off' });
                   if (photo?.path) {
@@ -458,6 +572,7 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
 
       setSampleIndex(0);
       setQualityScore(0);
+      setTrueDepthSignals(null);
       setGuidanceState('NO_FACE');
       setGuidanceMessage('Look directly at the camera (Frontal pose)');
       setErrorMessage(null);
@@ -493,5 +608,12 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
     errorMessage,
     startEnrollment,
     cancelLoop,
+    iosFrameProcessor,
+    useTrueDepth,
+    trueDepthCaps,
+    trueDepthSignals,
+    trueDepthFallbackReason,
+    onTrueDepthFrame,
+    onTrueDepthSessionError,
   };
 }

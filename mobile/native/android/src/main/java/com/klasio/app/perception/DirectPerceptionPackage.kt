@@ -1,3 +1,6 @@
+// Copyright 2026 Nikhil Soniya
+// SPDX-License-Identifier: Apache-2.0
+
 package com.klasio.app.perception
 
 import android.view.View

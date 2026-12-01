@@ -1,3 +1,6 @@
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
+
 from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets

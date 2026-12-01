@@ -1,35 +1,52 @@
-name: Build Android Release APK
+name: Build Android APK / AAB
 
 on:
-  push:
-    branches: [main, master, staging]
-    paths:
-      - 'mobile/**'
-      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
     inputs:
+      branch:
+        description: 'Branch, tag, or commit SHA to build (leave blank for selected workflow branch)'
+        required: false
+        default: ''
+        type: string
+      buildType:
+        description: 'Android build configuration'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      targetFormat:
+        description: 'Android build output target'
+        required: true
+        default: 'apk'
+        type: choice
+        options:
+          - apk
+          - aab
       apiUrl:
         description: 'Backend Server URL (e.g. https://payment-adaptor-pottery-answered.trycloudflare.com)'
         required: false
         default: 'https://payment-adaptor-pottery-answered.trycloudflare.com'
-  release:
-    types: [published]
+        type: string
 
 concurrency:
-  group: build-apk-${{ github.ref }}
+  group: build-android-${{ inputs.branch || github.ref }}-${{ inputs.buildType }}-${{ inputs.targetFormat }}
   cancel-in-progress: true
 
 jobs:
-  build-apk:
-    name: Build Universal Release APK
+  build-android:
+    name: Build Android (${{ inputs.buildType }} ${{ inputs.targetFormat }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
@@ -55,34 +72,62 @@ jobs:
         working-directory: mobile
         run: npx expo prebuild --platform android --clean
 
-      - name: Compile Universal Release APK with Gradle
+      - name: Compile Android Output with Gradle
         working-directory: mobile/android
         env:
           EXPO_PUBLIC_API_URL: ${{ inputs.apiUrl || vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL || 'https://payment-adaptor-pottery-answered.trycloudflare.com' }}
           GRADLE_OPTS: "-Xmx4096m -XX:MaxMetaspaceSize=1536m -Dorg.gradle.jvmargs=\"-Xmx4096m -XX:MaxMetaspaceSize=1536m -XX:+HeapDumpOnOutOfMemoryError\""
+          BUILD_TYPE: ${{ inputs.buildType }}
+          TARGET_FORMAT: ${{ inputs.targetFormat }}
         run: |
           sed -i 's/-XX:MaxMetaspaceSize=[0-9]*m/-XX:MaxMetaspaceSize=1536m/g' gradle.properties || true
           sed -i 's/-Xmx[0-9]*m/-Xmx4096m/g' gradle.properties || true
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          if [ "$TARGET_FORMAT" = "aab" ]; then
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              ./gradlew bundleDebug --no-daemon
+            else
+              ./gradlew bundleRelease --no-daemon
+            fi
+          else
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              ./gradlew assembleDebug --no-daemon
+            else
+              ./gradlew assembleRelease --no-daemon
+            fi
+          fi
 
-      - name: Organize Release Artifacts
-        working-directory: mobile/android/app/build/outputs/apk/release
+      - name: Organize Android Artifacts
+        id: artifact
+        working-directory: mobile/android/app/build/outputs
+        env:
+          BUILD_TYPE: ${{ inputs.buildType }}
+          TARGET_FORMAT: ${{ inputs.targetFormat }}
         run: |
-          cp app-release.apk klasio-release.apk || true
+          mkdir -p staged
+          if [ "$TARGET_FORMAT" = "aab" ]; then
+            SRC_FILE="bundle/${BUILD_TYPE}/app-${BUILD_TYPE}.aab"
+            OUT_NAME="klasio-${BUILD_TYPE}.aab"
+            ARTIFACT_NAME="klasio-universal-${BUILD_TYPE}-aab"
+          else
+            SRC_FILE="apk/${BUILD_TYPE}/app-${BUILD_TYPE}.apk"
+            OUT_NAME="klasio-${BUILD_TYPE}.apk"
+            ARTIFACT_NAME="klasio-universal-${BUILD_TYPE}-apk"
+          fi
 
-      - name: Upload Release APK as Build Artifact
+          if [ ! -f "$SRC_FILE" ]; then
+            echo "Expected Android output not found at $SRC_FILE"
+            exit 1
+          fi
+
+          cp "$SRC_FILE" "staged/$OUT_NAME"
+          echo "file=mobile/android/app/build/outputs/staged/$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Android Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: klasio-universal-release-apk
-          path: mobile/android/app/build/outputs/apk/release/klasio-release.apk
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ steps.artifact.outputs.file }}
           if-no-files-found: error
           retention-days: 30
-
-      - name: Attach APK to GitHub Release (Tag Triggers Only)
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: mobile/android/app/build/outputs/apk/release/klasio-release.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -8,11 +8,16 @@
  * Grabs frames directly from camera PreviewView memory and executes local ONNX Runtime inference.
  */
 
-import { NativeModules } from 'react-native';
-import { FaceDetectionResult, IFaceDetector, RawFrame } from '../../../perception/contracts';
-import { DetailedPerceptionTimings } from '../../../perception/perceptionClient';
-
-const { DirectPerception } = NativeModules;
+import type { FaceDetectionResult, IFaceDetector, RawFrame } from '../../../perception/contracts';
+import type { DetailedPerceptionTimings } from '../../../perception/perceptionClient';
+import {
+  BoundedFrameHandleTracker,
+  getDirectPerceptionModule,
+  getKlasioPerceptionModule,
+  getRuntimePlatform,
+  mapNativeLandmarksToContract,
+} from '../../../services/nativePerceptionBridge.ts';
+import type { IosNativeFramePayload } from '../../../hooks/useIosPerceptionFrameProcessor';
 
 export class DirectOnDeviceDetector implements IFaceDetector {
   readonly modelName = 'YuNet (In-Memory On-Device)';
@@ -24,6 +29,12 @@ export class DirectOnDeviceDetector implements IFaceDetector {
   private confidenceThreshold: number = 0.35;
   private inferenceSize: 320 | 640 = 640;
   private lastTimings: DetailedPerceptionTimings | null = null;
+  private latestIosPayload: IosNativeFramePayload | null = null;
+  private lastConsumedIosFrameId: string | null = null;
+  private readonly iosHandleTracker = new BoundedFrameHandleTracker({
+    maxHandles: 3,
+    defaultMaxAgeMs: 2500,
+  });
 
   constructor(cameraTag?: number | null, confidenceThreshold: number = 0.35) {
     this.cameraTag = cameraTag ?? null;
@@ -42,15 +53,50 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     this.inferenceSize = size;
   }
 
-  public async initialize(modelPath?: string): Promise<void> {
-    if (!DirectPerception) {
+  public ingestIosFramePayload(payload: IosNativeFramePayload): void {
+    if (!payload || payload.dropped || payload.error || !payload.frameId) return;
+    const handleId = payload.frameHandleId || payload.frameId;
+    this.iosHandleTracker.store(handleId, payload.timestampMs || Date.now(), 1024);
+    this.latestIosPayload = payload;
+  }
+
+  public clearIosFrameBuffer(): void {
+    this.iosHandleTracker.clear();
+    this.latestIosPayload = null;
+    this.lastConsumedIosFrameId = null;
+  }
+
+  public getLatestIosFrameHandleId(): string | null {
+    return this.latestIosPayload?.frameHandleId || this.latestIosPayload?.frameId || null;
+  }
+
+  public async initialize(_modelPath?: string): Promise<void> {
+    const platform = getRuntimePlatform();
+    if (platform === 'ios') {
+      const klasio = getKlasioPerceptionModule();
+      if (!klasio) {
+        console.warn('[DirectOnDeviceDetector] KlasioPerception native module is not registered on iOS.');
+        return;
+      }
+      if (typeof klasio.initialize === 'function') {
+        await klasio.initialize({
+          confidenceThreshold: this.confidenceThreshold,
+          inputSize: this.inferenceSize,
+        });
+      }
+      this.isInitialized = true;
+      return;
+    }
+
+    const directPerception = getDirectPerceptionModule();
+    if (!directPerception) {
       console.warn('[DirectOnDeviceDetector] DirectPerception native module is not registered.');
       return;
     }
-    await DirectPerception.initDetector('YuNet');
+    await directPerception.initDetector('YuNet');
     // Load the recognizer once, then invoke it only for confirmed tracks that
     // are due for a fresh identity observation.
-    await DirectPerception.initRecognizer('EdgeFace-XS');
+    await directPerception.initRecognizer('EdgeFace-XS');
     this.isInitialized = true;
   }
 
@@ -69,19 +115,60 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     timings?: DetailedPerceptionTimings;
     sourceFrameWidth?: number;
     sourceFrameHeight?: number;
+    frameHandleId?: string;
+    skippedDuplicateFrame?: boolean;
   }> {
     if (!this.isInitialized) {
       await this.initialize();
     }
 
-    if (!DirectPerception || this.cameraTag == null) {
+    const platform = getRuntimePlatform();
+    if (platform === 'ios') {
+      const klasio = getKlasioPerceptionModule();
+      if (!klasio) {
+        return { results: [] };
+      }
+
+      if (frame.uri && typeof klasio.processImageUri === 'function') {
+        const uriRes = await klasio.processImageUri(
+          frame.uri,
+          this.confidenceThreshold,
+          this.inferenceSize
+        );
+        return this.mapIosPayloadToResult(uriRes, frame);
+      }
+
+      const payload = this.latestIosPayload;
+      if (!payload) {
+        return { results: [], skippedDuplicateFrame: true };
+      }
+
+      const handleId = payload.frameHandleId || payload.frameId;
+      try {
+        this.iosHandleTracker.require(handleId, Date.now());
+      } catch {
+        this.latestIosPayload = null;
+        this.lastConsumedIosFrameId = null;
+        return { results: [], skippedDuplicateFrame: true };
+      }
+      const isDuplicate = handleId === this.lastConsumedIosFrameId;
+      this.lastConsumedIosFrameId = handleId;
+      const mapped = this.mapIosPayloadToResult(payload, frame);
+      return {
+        ...mapped,
+        skippedDuplicateFrame: isDuplicate,
+      };
+    }
+
+    const directPerception = getDirectPerceptionModule();
+    if (!directPerception || this.cameraTag == null) {
       return { results: [] };
     }
 
     const clientStart = performance.now();
     const captureTimestamp = frame.captureTimestampMs || Date.now();
 
-    const nativeRes = await DirectPerception.detectFacesInMemory(this.cameraTag, {
+    const nativeRes = await directPerception.detectFacesInMemory(this.cameraTag, {
       confidenceThreshold: this.confidenceThreshold,
       computeEmbeddings: false,
       mirrorInputHorizontally: this.mirrorInputHorizontally,
@@ -161,7 +248,84 @@ export class DirectOnDeviceDetector implements IFaceDetector {
     };
   }
 
+  private mapIosPayloadToResult(
+    payload: IosNativeFramePayload,
+    fallbackFrame: RawFrame
+  ): {
+    results: FaceDetectionResult[];
+    timings: DetailedPerceptionTimings;
+    sourceFrameWidth?: number;
+    sourceFrameHeight?: number;
+    frameHandleId?: string;
+  } {
+    const captureTimestamp = payload.timestampMs || fallbackFrame.captureTimestampMs || Date.now();
+    const handleId = payload.frameHandleId || payload.frameId || fallbackFrame.frameId || '';
+    const inferMs = Math.round(payload.inferenceMs || 0);
+    const resultAge = Math.max(0, Math.round(Date.now() - captureTimestamp));
+
+    const faces: FaceDetectionResult[] = (payload.faces || []).map((f) => ({
+      boundingBox: {
+        x: f.box.x,
+        y: f.box.y,
+        width: f.box.width,
+        height: f.box.height,
+      },
+      confidence: f.confidence,
+      landmarks: f.landmarks
+        ? mapNativeLandmarksToContract(f.landmarks, 'anatomical_klasio_kotlin')
+        : undefined,
+      latencyMs: inferMs,
+      frameId: handleId,
+      captureTimestampMs: captureTimestamp,
+      resultTimestampMs: Date.now(),
+      embedding: Array.isArray(f.embedding) ? new Float32Array(f.embedding) : undefined,
+    }));
+
+    const timings: DetailedPerceptionTimings = {
+      frameId: handleId,
+      captureTimestampMs: captureTimestamp,
+      captureToResultLatencyMs: inferMs + resultAge,
+      resultAgeWhenRenderedMs: resultAge,
+      queueDepth: 0,
+      isStale: false,
+      frameAcquisitionMs: 0,
+      preprocessMs: 0,
+      yunetInferenceMs: inferMs,
+      postprocessMs: 0,
+      embeddingMs: 0,
+      frameConversionMs: 0,
+      networkRoundtripMs: 0,
+      networkTransportMs: 0,
+      serverPayloadReadMs: 0,
+      serverDecodeImageMs: 0,
+      serverPreprocessMs: 0,
+      serverInferenceMs: inferMs,
+      serverPostprocessMs: 0,
+      serverTotalMs: inferMs,
+      clientTotalMs: inferMs,
+      clientResultHandlingMs: 0,
+      totalEndToEndMs: inferMs,
+      overheadOutsideInferenceMs: 0,
+    };
+
+    this.lastTimings = timings;
+    return {
+      results: faces,
+      timings,
+      sourceFrameWidth: payload.width,
+      sourceFrameHeight: payload.height,
+      frameHandleId: handleId,
+    };
+  }
+
   public async dispose(): Promise<void> {
+    this.clearIosFrameBuffer();
+    if (getRuntimePlatform() === 'ios') {
+      const klasio = getKlasioPerceptionModule();
+      if (klasio && typeof klasio.dispose === 'function') {
+        await klasio.dispose();
+      }
+    }
     this.isInitialized = false;
   }
 }

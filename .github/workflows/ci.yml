@@ -1,10 +1,27 @@
-name: Attendly CI Pipeline
+name: Klasio CI & Verification Tests
 
 on:
-  push:
-    branches: [main, master, staging]
-  pull_request:
-    branches: [main, master, staging]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch, tag, or commit SHA to test (leave blank for selected workflow branch)'
+        required: false
+        default: ''
+        type: string
+      suite:
+        description: 'Verification suite to execute'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - backend
+          - mobile
+          - staging-lint
+
+concurrency:
+  group: ci-${{ inputs.branch || github.ref }}-${{ inputs.suite }}
+  cancel-in-progress: true
 
 jobs:
   # ============================================================================
@@ -12,6 +29,7 @@ jobs:
   # ============================================================================
   backend-gate:
     name: Backend Tests & Coverage Gate (Python 3.12)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'backend' }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -31,6 +49,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -74,10 +94,13 @@ jobs:
   # ============================================================================
   mobile-gate:
     name: Mobile Typecheck & Invariant Suites (Node 22)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'mobile' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -102,16 +125,20 @@ jobs:
           npm run test:sync
           npm run test:session
           npm run test:enrollment
+          npm run test:ios
 
   # ============================================================================
   # 3. Deployment Configuration Lint Gate
   # ============================================================================
   staging-lint-gate:
     name: Staging Docker Compose Validation
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'staging-lint' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
 
       - name: Validate Production Docker Compose Syntax
         env:

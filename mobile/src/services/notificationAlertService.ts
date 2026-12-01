@@ -20,16 +20,18 @@ export function subscribeNotificationAlerts(listener: NotificationAlertListener)
 }
 
 /**
- * Triggers native Android system notification feedback:
- * 1. Native ToastAndroid popup (bottom of the screen).
- * 2. Vibration haptic pattern (varying by priority).
- * 3. Broadcasts to In-App HUD listeners for real-time status bar banner.
+ * Triggers cross-platform native + in-app notification feedback:
+ * 1. Native ToastAndroid popup on Android; subtle HUD toast on iOS & Android.
+ * 2. Vibration haptic pattern (varying by priority) unless suppressed.
+ * 3. Broadcasts to In-App HUD listeners for real-time banner display.
  */
-export function triggerNotificationAlert(payload: AlertNotificationPayload): void {
+export function triggerNotificationAlert(
+  payload: AlertNotificationPayload & { silent?: boolean }
+): void {
   // 1. Android Native Toast
   if (Platform.OS === 'android') {
     try {
-      const toastText = `${payload.title}: ${payload.message}`;
+      const toastText = payload.title ? `${payload.title}: ${payload.message}` : payload.message;
       ToastAndroid.showWithGravity(
         toastText.slice(0, 140),
         ToastAndroid.LONG,
@@ -39,14 +41,16 @@ export function triggerNotificationAlert(payload: AlertNotificationPayload): voi
   }
 
   // 2. Native Vibration feedback based on priority
-  try {
-    const p = payload.priority?.toUpperCase();
-    if (p === 'HIGH' || p === 'URGENT') {
-      Vibration.vibrate([0, 180, 80, 180]);
-    } else {
-      Vibration.vibrate(120);
-    }
-  } catch (_) {}
+  if (!payload.silent) {
+    try {
+      const p = payload.priority?.toUpperCase();
+      if (p === 'HIGH' || p === 'URGENT') {
+        Vibration.vibrate([0, 180, 80, 180]);
+      } else {
+        Vibration.vibrate(120);
+      }
+    } catch (_) {}
+  }
 
   // 3. Broadcast to In-App HUD listeners
   listeners.forEach((fn) => {

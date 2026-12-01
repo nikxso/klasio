@@ -36,6 +36,8 @@ import { Colors, Radii } from '@/theme/tokens';
 import { AccessRestrictedView } from '@/components/ui/kit';
 import { SessionStore } from '@/storage/sessionStore';
 import { useFaceEnrollment } from '@/hooks/useFaceEnrollment';
+import { TrueDepthEnrollmentView } from '@/components/TrueDepthEnrollmentView';
+import { resolveSingleCameraOwner } from '@/services/trueDepthService';
 
 const POSES = [
   { label: 'Look straight ahead', sublabel: 'Neutral expression', icon: Smile, step: 'FRONTAL' as const },
@@ -89,6 +91,11 @@ export default function FacultyEnrollmentScreen() {
     errorMessage,
     startEnrollment,
     cancelLoop,
+    iosFrameProcessor,
+    useTrueDepth,
+    trueDepthSignals,
+    onTrueDepthFrame,
+    onTrueDepthSessionError,
   } = useFaceEnrollment({
     studentUserId,
     studentName,
@@ -96,6 +103,13 @@ export default function FacultyEnrollmentScreen() {
     academicTermId: '2026-FALL-SEM5',
     teachingAssignmentId,
     isFacultyAssisted: true,
+    cameraFacing: cameraPosition,
+  });
+
+  const cameraOwner = resolveSingleCameraOwner({
+    sessionActive: status === 'GUIDING',
+    hasPermission,
+    useTrueDepth,
   });
 
   useEffect(() => {
@@ -213,12 +227,21 @@ export default function FacultyEnrollmentScreen() {
       <View style={styles.cameraWrapper}>
         <StatusBar style="light" />
 
-        {device && hasPermission ? (
+        {cameraOwner === 'truedepth_native_view' ? (
+          <TrueDepthEnrollmentView
+            active={status === 'GUIDING'}
+            enableTrueDepth
+            onTrueDepthFrame={onTrueDepthFrame}
+            onSessionError={onTrueDepthSessionError}
+            style={StyleSheet.absoluteFill}
+          />
+        ) : device && hasPermission ? (
           <Camera
             ref={cameraRef}
             style={StyleSheet.absoluteFill}
             device={device}
             isActive={status === 'GUIDING'}
+            frameProcessor={iosFrameProcessor}
             photo
             photoHdr={false}
             photoQualityBalance="quality"
@@ -256,6 +279,11 @@ export default function FacultyEnrollmentScreen() {
             </Svg>
             <View style={styles.cameraOval} />
           </View>
+          {cameraOwner === 'truedepth_native_view' && trueDepthSignals?.hasDepth && (
+            <Text style={{ color: '#7fd1ad', fontSize: 12, marginTop: 8, textAlign: 'center' }}>
+              {trueDepthSignals.guidanceMessage}
+            </Text>
+          )}
         </View>
 
         {/* Top Header & Camera Toggle */}

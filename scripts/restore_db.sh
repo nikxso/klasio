@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
 # ==============================================================================
 # Attendly - Database Restore Script
 # Restores a custom-format PostgreSQL backup onto a target database

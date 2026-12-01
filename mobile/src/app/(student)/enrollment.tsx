@@ -30,6 +30,8 @@ import { Colors, Radii } from '@/theme/tokens';
 import { Brand } from '@/constants/brand';
 import { SessionStore } from '@/storage/sessionStore';
 import { useFaceEnrollment } from '@/hooks/useFaceEnrollment';
+import { TrueDepthEnrollmentView } from '@/components/TrueDepthEnrollmentView';
+import { resolveSingleCameraOwner } from '@/services/trueDepthService';
 
 const POSES = [
   { label: 'Look straight ahead', sublabel: 'Neutral expression', icon: Smile, step: 'FRONTAL' as const },
@@ -65,12 +67,24 @@ export default function StudentEnrollmentScreen() {
     errorMessage,
     startEnrollment,
     cancelLoop,
+    iosFrameProcessor,
+    useTrueDepth,
+    trueDepthSignals,
+    onTrueDepthFrame,
+    onTrueDepthSessionError,
   } = useFaceEnrollment({
     studentUserId,
     studentName,
     institutionalId,
     academicTermId: '2026-FALL-SEM5',
     isFacultyAssisted: false,
+    cameraFacing: 'front',
+  });
+
+  const cameraOwner = resolveSingleCameraOwner({
+    sessionActive: sessionActive && !enrollmentComplete,
+    hasPermission,
+    useTrueDepth,
   });
 
   if (!currentUser) {
@@ -214,11 +228,20 @@ export default function StudentEnrollmentScreen() {
 
         {/* Viewfinder Oval with Live Camera Preview */}
         <View style={styles.cameraOval}>
-          {frontDevice && hasPermission && !enrollmentComplete ? (
+          {cameraOwner === 'truedepth_native_view' ? (
+            <TrueDepthEnrollmentView
+              active={sessionActive && !enrollmentComplete}
+              enableTrueDepth
+              onTrueDepthFrame={onTrueDepthFrame}
+              onSessionError={onTrueDepthSessionError}
+              style={StyleSheet.absoluteFill}
+            />
+          ) : cameraOwner === 'vision_camera' && frontDevice ? (
             <Camera
               ref={cameraRef}
               style={StyleSheet.absoluteFill}
               device={frontDevice}
+              frameProcessor={iosFrameProcessor}
               photo
               photoHdr={false}
               photoQualityBalance="quality"
@@ -267,6 +290,11 @@ export default function StudentEnrollmentScreen() {
         {!enrollmentComplete && !isSubmitting && !errorMessage && (
           <Text style={styles.stepBadge}>
             Step {Math.min(sampleIndex + 1, POSES.length)} of {POSES.length} · {currentPose.sublabel}
+          </Text>
+        )}
+        {cameraOwner === 'truedepth_native_view' && trueDepthSignals?.hasDepth && (
+          <Text style={[styles.stepBadge, { marginTop: 4, opacity: 0.85 }]}>
+            {trueDepthSignals.guidanceMessage}
           </Text>
         )}
       </View>

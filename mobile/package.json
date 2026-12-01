@@ -33,7 +33,8 @@
     "react-native-svg": "^15.15.5",
     "react-native-vision-camera": "^4.6.3",
     "react-native-web": "~0.21.0",
-    "react-native-worklets": "0.10.1"
+    "react-native-worklets": "0.10.1",
+    "react-native-worklets-core": "^1.6.3"
   },
   "devDependencies": {
     "@types/react": "~19.2.2",
@@ -46,10 +47,11 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "lint": "expo lint",
-    "test": "npm run test:storage && npm run test:provenance && npm run test:perception && npm run test:tracker && npm run test:quality && npm run test:embedder && npm run test:matcher && npm run test:accumulator && npm run test:enrollment && npm run test:review && npm run test:sync && npm run test:session && npm run test:gallery && npm run test:student && npm run test:requests && npm run test:nav && npm run test:workflow",
+    "test": "npm run test:storage && npm run test:provenance && npm run test:perception && npm run test:ios && npm run test:tracker && npm run test:quality && npm run test:embedder && npm run test:matcher && npm run test:accumulator && npm run test:enrollment && npm run test:review && npm run test:sync && npm run test:session && npm run test:gallery && npm run test:student && npm run test:requests && npm run test:nav && npm run test:workflow",
     "test:storage": "node src/storage/__tests__/database.test.mjs",
     "test:provenance": "node --test src/storage/__tests__/targetSchemaV2Provenance.test.mjs",
     "test:perception": "node --test src/perception/__tests__/cameraFormatPolicy.test.mjs",
+    "test:ios": "node --test src/perception/__tests__/nativePerceptionBridge.test.mjs src/perception/__tests__/iosReferenceParity.test.mjs src/perception/__tests__/iosPlatformAndTrueDepth.test.mjs",
     "test:tracker": "node --test src/lab/__tests__/temporalTracker.test.mjs",
     "test:quality": "node --test src/lab/__tests__/qualityGate.test.mjs",
     "test:embedder": "node --test src/lab/__tests__/faceEmbedder.test.mjs",

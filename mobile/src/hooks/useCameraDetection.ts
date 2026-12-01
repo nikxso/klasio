@@ -6,7 +6,12 @@ import {
   Animated,
   findNodeHandle,
   Alert,
+  Platform,
 } from 'react-native';
+import {
+  useIosPerceptionFrameProcessor,
+  type IosNativeFramePayload,
+} from './useIosPerceptionFrameProcessor';
 import {
   Camera,
   useCameraDevice,
@@ -388,6 +393,23 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
     () => new DirectOnDeviceDetector(null, 0.35),
     []
   );
+  const latestIosFrameHandleIdRef = useRef<string | null>(null);
+
+  const handleIosFrameDetected = useCallback(
+    (payload: IosNativeFramePayload) => {
+      latestIosFrameHandleIdRef.current = payload.frameHandleId || payload.frameId;
+      directDetector.ingestIosFramePayload(payload);
+    },
+    [directDetector]
+  );
+
+  const { frameProcessor: iosFrameProcessor } = useIosPerceptionFrameProcessor({
+    enabled: Platform.OS === 'ios' && isCameraActive && activeDetector === 'YuNet-InMemory',
+    minIntervalMs: 120,
+    minConfidence: 0.35,
+    inputSize: 640,
+    onFrameDetected: handleIosFrameDetected,
+  });
 
   // Gallery initialization
   useEffect(() => {
@@ -597,6 +619,8 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
   useEffect(() => {
     if (!isCameraActive) {
       setDetectedFaces([]);
+      latestIosFrameHandleIdRef.current = null;
+      directDetector.clearIosFrameBuffer();
       return;
     }
 
@@ -630,13 +654,15 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
           let acquisitionMs = 0;
 
           if (activeDetector === 'YuNet-InMemory') {
-            const nodeHandle = findNodeHandle(cameraRef.current);
-            if (nodeHandle) {
-              directDetector.setCameraTag(nodeHandle);
+            if (Platform.OS !== 'ios') {
+              const nodeHandle = findNodeHandle(cameraRef.current);
+              if (nodeHandle) {
+                directDetector.setCameraTag(nodeHandle);
+              }
+              // VisionCamera mirrors the front preview, which is also the orientation
+              // used during existing front-camera enrollment. Mirror rear frames to match it.
+              directDetector.setMirrorInputHorizontally(cameraPosition === 'back' && mirrorRearInputDebug);
             }
-            // VisionCamera mirrors the front preview, which is also the orientation
-            // used during existing front-camera enrollment. Mirror rear frames to match it.
-            directDetector.setMirrorInputHorizontally(cameraPosition === 'back' && mirrorRearInputDebug);
             directDetector.setInferenceSize(analysisPreference === 'LIGHTWEIGHT_320' ? 320 : 640);
 
             const rawFrame: RawFrame = {
@@ -645,12 +671,18 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
               format: 'rgba',
               timestampMs: captureStartWall,
               captureTimestampMs: captureStartWall,
-              data: '',
+              data: Platform.OS === 'ios' ? 'ios_frame_handle' : '',
               rotationDegrees: 0,
               frameId,
             };
 
             const directResult = await directDetector.detectFacesDetailed(rawFrame);
+            if (Platform.OS === 'ios' && directResult.skippedDuplicateFrame) {
+              return;
+            }
+            if (directResult.frameHandleId) {
+              latestIosFrameHandleIdRef.current = directResult.frameHandleId;
+            }
             detections = directResult.results;
             timings = directResult.timings;
             acquisitionMs = timings?.frameAcquisitionMs ?? 0;
@@ -787,6 +819,10 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
               let batchEmbeddings: Float32Array[] | null = null;
               const batchCameraTag = findNodeHandle(cameraRef.current);
+              const batchHandle: number | string | null =
+                Platform.OS === 'ios'
+                  ? (latestIosFrameHandleIdRef.current || directDetector.getLatestIosFrameHandleId())
+                  : batchCameraTag;
               const baseMirrorCrop = cameraPosition === 'back' && mirrorRearInputDebug;
               const mirrorCropByTrack = new Map<number, boolean>();
               for (const track of tracksForEmbedding) {
@@ -805,15 +841,18 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                 );
                 mirrorCropByTrack.set(track.trackId, preferredMirror);
               }
-              if (tracksForEmbedding.length > 0 && batchCameraTag != null) {
+              if (tracksForEmbedding.length > 0 && batchHandle != null) {
                 const embeddingStart = performance.now();
                 try {
                   batchEmbeddings = await embedderRef.current.embedCameraBatch(
-                    batchCameraTag,
+                    batchHandle,
                     tracksForEmbedding.map((track) => ({
                       box: track.boundingBox,
                       landmarks: track.landmarks,
-                      mirrorSourceHorizontally: mirrorCropByTrack.get(track.trackId) ?? baseMirrorCrop,
+                      mirrorSourceHorizontally:
+                        Platform.OS === 'ios'
+                          ? false
+                          : (mirrorCropByTrack.get(track.trackId) ?? baseMirrorCrop),
                     })),
                   );
                 } catch (batchError) {
@@ -834,12 +873,13 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                       height: analysisH,
                       format: 'rgba',
                       timestampMs: captureStartWall,
-                      data: new Uint8Array(64),
+                      data: Platform.OS === 'ios' ? 'ios_frame_handle' : new Uint8Array(64),
+                      frameId: typeof batchHandle === 'string' ? batchHandle : undefined,
                       rotationDegrees: 0,
                     },
                     box: track.boundingBox,
                     landmarks: track.landmarks,
-                    cameraTag: batchCameraTag,
+                    cameraTag: typeof batchHandle === 'number' ? batchHandle : batchCameraTag,
                   }, true);
                   batchEmbeddings.push(fallback.embedding);
                 }
@@ -858,10 +898,11 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
                 return match;
               });
 
-              const mirroredRetryIndices = embeddingOrientationMode === 'auto'
-                ? normalMatches.flatMap((match, index) =>
-                    needsMirroredRetry(match, BIOMETRIC_CONFIG.COSINE_SIMILARITY_THRESHOLD) ? [index] : [])
-                : [];
+              const mirroredRetryIndices =
+                Platform.OS === 'ios' || embeddingOrientationMode !== 'auto'
+                  ? []
+                  : normalMatches.flatMap((match, index) =>
+                      needsMirroredRetry(match, BIOMETRIC_CONFIG.COSINE_SIMILARITY_THRESHOLD) ? [index] : []);
               const mirroredMatches = new Map<number, ReturnType<typeof matcherRef.current.findMatch>>();
               if (mirroredRetryIndices.length > 0 && batchCameraTag != null) {
                 const alternateStart = performance.now();
@@ -1301,5 +1342,6 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
     rosterStats,
     getAccumulatedCandidates,
     isGalleryLoaded,
+    iosFrameProcessor,
   };
 }

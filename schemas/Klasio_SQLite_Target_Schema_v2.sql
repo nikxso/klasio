@@ -1,3 +1,5 @@
+-- Copyright 2026 Nikhil Soniya
+-- SPDX-License-Identifier: Apache-2.0
 -- =============================================================================
 -- KLASIO - SQLite local/offline target schema (single-institution installation)
 -- =============================================================================

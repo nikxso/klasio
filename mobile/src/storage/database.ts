@@ -1,3 +1,6 @@
+// Copyright 2026 Nikhil Soniya
+// SPDX-License-Identifier: Apache-2.0
+
 import * as SQLite from 'expo-sqlite';
 
 export const DB_NAME = 'atten_offline.db';

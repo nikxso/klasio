@@ -1,3 +1,6 @@
+# Copyright 2026 Nikhil Soniya
+# SPDX-License-Identifier: Apache-2.0
+
 import base64
 from datetime import date, datetime, timezone
 import hashlib
