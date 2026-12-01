@@ -1,230 +1,732 @@
-# Klasio — Automated Student Attendance Monitoring and Analytics System for Colleges
+# Klasio
 
-> **Academic Master Engineering & Research Submission**  
-> **Target Hardware Platform**: Motorola Moto G54 5G (`ZD222G4RN9`, Android 15 / API 35, MediaTek Dimensity 7020)  
-> **Production Perception Stack**: On-Device YuNet (Face Detection) + ArcFace 5-Point Canonical Similarity Transform + EdgeFace-XS (512-D ONNX Face Embedding) + Session-Scoped Cosine Gallery Matcher  
-> **Full Test Suite Status**: **16 of 16 Mobile Test Suites Passing (100%)**, **Backend Integration Suite Passing (100%)**, **TypeScript Build Clean (0 Errors)**
+Klasio is an open-source, offline-first student attendance monitoring and analytics system built for colleges and universities.
 
----
+It combines on-device face recognition, mobile attendance management, academic analytics, and offline synchronization to make classroom attendance simpler and more manageable.
+### Highlights
 
-## 1. Executive Summary & Core Philosophy
+- **On-device face recognition:** Face detection and recognition run locally on the Android device.
+    
+- **Faculty-controlled attendance:** Recognition suggests candidates; faculty members review and authorize attendance.
+    
+- **Offline-first operation:** Attendance sessions can be finalized without an internet connection and synchronized later.
+    
+- **Attendance analytics:** Subject-wise statistics, shortage indicators, and institutional reports.
+    
+- **Guided face enrollment:** Students register their biometric templates through a guided enrollment experience.
+    
+- **Institution-focused architecture:** Academic structures, teaching assignments, institutional access control, and attendance records are part of the platform.
+    
+## Technology stack
 
-**Klasio** is an offline-first, mobile-centric student attendance monitoring and analytics system designed specifically for higher education collegiate environments. It automates roll-call attendance in large classrooms (60–120+ students) using edge computer vision while strictly preserving academic governance, faculty authority, and student biometric privacy.
+Klasio combines mobile development, backend services, database infrastructure, and on-device machine learning.
 
-### Core Architectural Philosophy
-
-$$\text{Edge AI Detects \& Suggests} \longrightarrow \text{Faculty Reviews \& Authorizes} \longrightarrow \text{SQLite Records (Offline)} \longrightarrow \text{Backend Synchronizes (Idempotent)}$$
-
-1. **Assistance, Not Final Authority**: Edge computer vision and face recognition assist faculty in rapidly accounting for students in dense classrooms; they are **never** the final authority. An on-device face match produces a *recognition candidate event*, never an immutable attendance record until explicitly approved by the instructor.
-2. **Recognition Failure $\neq$ Absence**: If a student is occluded, poorly lit, or unobserved during scanning, the system flags them for quick manual faculty verification. **Students are never automatically marked absent by an algorithm.**
-3. **Strict Biometric Privacy & Ephemeral Memory**: Raw camera frames and full-resolution facial photographs are processed ephemerally in-memory (RAM) and immediately discarded. **Zero raw images or video streams are ever stored to flash storage or transmitted across the network.** Only 512-dimensional L2-normalized feature vectors (EdgeFace-XS) are retained.
-4. **Session-Scoped Roster Isolation**: The mobile matching gallery is dynamically scoped exclusively to students officially enrolled in the active course section and teaching assignment. Cross-class biometric leakage and false positives against uninvolved university cohorts are mathematically eliminated ($N_{\text{gallery}} \le N_{\text{roster}}$).
-
----
-
-## 2. End-to-End Perception Architecture
-
-The live perception engine executes entirely on the physical Android device without cloud dependencies.
-
-```mermaid
-flowchart TD
-    subgraph Capture["1. Frame Capture & Native Perception (Android 15)"]
-        Cam["Camera PreviewView (640x640 Bitmap)"] --> NativeMod["DirectPerceptionModule.kt (Native JNI)"]
-        NativeMod --> YuNet["YuNet Face Detection (ONNX Runtime)\n- Input: 640x640 RGB\n- Conf >= 0.35"]
-        YuNet --> Box["Bounding Box (x, y, w, h)"]
-        YuNet --> Landmarks["5 Facial Keypoints\n(Eyes, Nose, Mouth Corners)"]
-    end
-
-    subgraph Alignment["2. Geometric Alignment & Tensor Prep"]
-        Landmarks --> AffineWarp["ArcFace 5-Point Canonical Similarity Transform\n- Target 112x112 ArcFace Geometry\n- Skia Matrix Bilinear Affine Warp"]
-        AffineWarp --> Crop112["Aligned Face Crop (112x112 ARGB_8888)"]
-        Crop112 --> Norm["Tensor Normalization\n- NCHW Float32\n- (Pixel - 127.5) / 127.5"]
-    end
-
-    subgraph Embedding["3. Neural Embedding & Vector Normalization"]
-        Norm --> EdgeFace["EdgeFace-XS ONNX Runtime\n- Input: [1, 3, 112, 112]\n- Output: [1, 512] Float32"]
-        EdgeFace --> L2Norm["Unit L2 Normalization\nv / ||v||_2 in R^512"]
-        L2Norm --> B64["RFC 4648 Base64 Serialization\n(2048 Bytes Little-Endian)"]
-    end
-
-    subgraph TrackingMatching["4. Tracking, Quality Gating & Matching (TypeScript)"]
-        Box --> Centroid["Temporal Centroid & IoU Tracker\n- Monotonic Track IDs\n- 400ms Coasting Buffer"]
-        L2Norm --> QualityGate["Multi-Dimensional Quality Gate\n- Size, Aspect Ratio, Landmark Check\n- Yaw <= 16°, Pitch <= 14°, Roll <= 12°"]
-        QualityGate --> Matcher["CosineGalleryMatcher\n- Session-Scoped Roster Gallery\n- Student Multi-Sample Aggregation"]
-        Matcher --> Top2Margin["Top-2 Margin Gating\n- Sim >= 0.40 & Margin >= 0.10 -> CANDIDATE\n- Margin < 0.10 -> AMBIGUOUS\n- Sim < 0.40 -> UNKNOWN"]
-    end
-
-    subgraph ReviewSync["5. Review, Finalization & Synchronization"]
-        Top2Margin --> ReviewSheet["Faculty Review Sheet\n(Present / Absent / Manual Override)"]
-        ReviewSheet --> Finalize["Cryptographic Session Finalization\n- Hash: SHA-256(Session Records)\n- Status: FINALIZED"]
-        Finalize --> LocalDB["Local SQLite (atten_offline.db)\n- WAL Mode & Sync Queue"]
-        LocalDB --> BackendSync["Idempotent API Sync\nPOST /api/v1/attendance/sessions/sync\nFastAPI + PostgreSQL 16"]
-    end
-```
-
----
-
-## 3. Physical Device Verification (Motorola Moto G54 5G)
-
-The complete application has been compiled, installed, and validated on physical hardware under production conditions.
-
-| Specification | Device Measurement / Configuration |
+|Component|Technology|
 |---|---|
-| **Device Model** | Motorola Moto G54 5G (`ZD222G4RN9`) |
-| **Operating System** | Android 15 (API Level 35) |
-| **SoC / Architecture** | MediaTek Dimensity 7020 (8-core: 2x Cortex-A78 @ 2.2GHz + 6x Cortex-A55 @ 2.0GHz) / `arm64-v8a` |
-| **RAM / Storage** | 12 GB LPDDR4X / UFS 2.2 |
-| **Camera Viewfinder** | CameraX / VisionCamera PreviewView (Decoupled 640x640 ML analysis) |
-| **Detection Model** | `face_detection_yunet_2023mar.onnx` (227 KB, bundled in assets) |
-| **Recognition Model** | `edgeface_xs.onnx` (6.94 MB, SHA-256: `9206e2eb...`, 512-D, bundled in assets) |
-| **ONNX Runtime Engine** | `com.microsoft.onnxruntime:onnxruntime-android:1.19.2` (NNAPI / CPU Fallback) |
+|Mobile Application|React Native, Expo, TypeScript|
+|Android Native Integration|Kotlin|
+|Backend API|Python, FastAPI|
+|Primary Database|PostgreSQL 16|
+|Offline Database|SQLite|
+|Face Detection|YuNet|
+|Face Recognition|EdgeFace-XS|
+|Face Alignment|ArcFace 5-point alignment|
+|ML Inference|ONNX Runtime|
+|Database Migrations|Alembic|
+|Containerization|Docker, Docker Compose|
+|Reverse Proxy|Nginx|
+|Automation|GitHub Actions|
 
-### On-Device Latency & Telemetry Profile
 
-Real-time telemetry measured from the live camera scanning HUD on the Moto G54:
+## Physical device validation
 
-| Pipeline Stage | Measured Latency | Implementation Detail |
-|---|---|---|
-| **Frame Acquisition** | ~78 ms | Direct memory bitmap acquisition from `PreviewView.getBitmap()` |
-| **Preprocessing & Resizing** | ~51 ms | Bilinear downsampling to 640x640 with letterbox coordinate mapping |
-| **YuNet Face Detection** | ~150 ms | ONNX Runtime CPU inference evaluating multi-scale feature maps |
-| **ArcFace Alignment Warp** | ~6 ms | Hardware-accelerated Skia `Matrix` affine transform to canonical 112x112 |
-| **EdgeFace-XS Embedding** | ~24 ms | Hybrid CNN-ViT 512-D inference + unit L2 vector normalization |
-| **Gallery Matching** | < 0.2 ms | Linear cosine similarity search across roster with student-level aggregation |
-| **Total Frame Turnaround** | **~310–350 ms** | **~3 FPS sustained observation rate** (sufficient for stationary & walking classroom scans) |
-| **Garbage Collection Overhead** | < 1.5 ms pause | Zero image buffer leaks; background mark-compact GC paused < 1.3ms |
+The Android perception pipeline has been tested on physical hardware.
+
+<details> <summary><strong>Motorola Moto G54 5G — Android 15</strong></summary>
+
+|Specification|Configuration|
+|---|---|
+|Device|Motorola Moto G54 5G|
+|Operating System|Android 15 (API 35)|
+|Processor|MediaTek Dimensity 7020|
+|Architecture|arm64-v8a|
+|Camera Pipeline|CameraX / VisionCamera|
+|Inference|ONNX Runtime|
+
+### Observed perception latency
+
+Measurements recorded from the classroom scanning interface:
+
+|Pipeline Stage|Observed Latency|
+|---|---|
+|Frame Acquisition|~78 ms|
+|Preprocessing|~51 ms|
+|Face Detection|~150 ms|
+|Face Alignment|~6 ms|
+|Face Embedding|~24 ms|
+|Gallery Matching|<0.2 ms|
+|Total Frame Turnaround|~310–350 ms|
+
+The observed processing rate was approximately 3 FPS under the tested configuration.
+
+These are device-specific observations, not guaranteed performance figures. Actual performance depends on lighting, device hardware, camera configuration, and classroom conditions.
+
+</details>
+
+**Platform status:** The documented physical-device validation is Android-specific. iOS compilation, simulator testing, and physical-device validation are separate outstanding verification requirements.
 
 ---
 
-## 4. Demonstrable User Journeys & Roles
+# Getting started
 
-The system implements 3 distinct role shells with full Figma design system parity (`#205442` Forest Green, `#F8F2E7` Cream, `#7F8D64` Sage):
+Klasio consists of two main development components:
 
-### 1. Student Shell (`/(student)`)
-- **Dashboard & Health Ring**: Real-time attendance percentage ring (e.g. 82%), shortage alerts (e.g. "Operating Systems at 71% - attend next 3 classes to reach 75% collegiate threshold"), and subject-by-subject status breakdown.
-- **Attendance Calendar**: Monthly interactive calendar showing Present (green), Absent (red), and Excused (amber) class periods with zero invented records.
-- **Attendance Grievance Requests**: Self-service grievance submission ("+ Report a mistake") with 3-stage visual progress timeline (`Sent` $\rightarrow$ `Being reviewed` $\rightarrow$ `Decision`).
-- **Guided Face Enrollment**: Single-person 3-pose registration (`FRONTAL`, `SLIGHT_LEFT`, `SLIGHT_RIGHT`) with real-time oval framing guidance, ArcFace canonical alignment, pairwise consistency validation ($\ge 0.60$), and automated upload of 512-D unit template to backend.
+- **Backend:** FastAPI + PostgreSQL.
+    
+- **Mobile:** Expo + React Native + native Android Kotlin modules.
+    
 
-### 2. Faculty Shell (`/(faculty)`)
-- **Assigned Sections**: Class schedule overview with course codes, classroom locations, student count, and attendance shortage indicators.
-- **Live Classroom Scanner**: Full-screen isolated viewfinder with real-time face detection boxes, 5-point landmark dots, monotonic track IDs (e.g. `Track #40 [GOOD 97%]`), and latency telemetry HUD.
-- **Recognition Candidate Gating**: Top-1 candidate matches confirmed via observation-rate temporal buffer; ambiguous faces (competing candidates within $\Delta < 0.10$) and unknown faces highlighted for faculty discretion.
-- **Authoritative Review Sheet**: Pre-finalization review drawer displaying Present, Absent, and Unmatched cohorts with one-tap toggle overrides.
-- **Audit-Proof Finalization**: Cryptographic attendance sealing generating a deterministic SHA-256 hash over student attendance states.
-- **Offline-First Synchronization**: Sessions finalized without network access are queued in SQLite (`atten_offline.db`) and automatically synchronized with idempotent backend endpoints upon reconnection.
+You can run the backend directly on your computer while using Docker for PostgreSQL. Alternatively, you can run the complete backend infrastructure through Docker Compose.
 
-### 3. Admin Shell (`/(admin)`)
-- **Institutional Analytics**: Real-time university dashboard tracking overall collegiate attendance rate, active class sections, and severe shortage alerts.
-- **Directory & Rosters**: Student and faculty user directory with academic section enrollments and substitute teaching delegations.
-- **System Settings**: Model baseline configuration, biometric retention policies (default 365 days), and remote device status broadcast.
+## 1. Prerequisites
 
----
+|Requirement|Version / Configuration|
+|---|---|
+|Git|Recent version|
+|Node.js|20 or newer|
+|npm|10 or newer|
+|Python|3.12 recommended|
+|uv|Python package and environment manager|
+|Docker|Docker Engine|
+|Docker Compose|Compose V2|
+|Java|JDK 17|
+|Android SDK|API 35|
+|Android NDK|27 or newer|
+|ADB|Android Debug Bridge|
 
-## 5. Verification & Test Suite Summary
+For Android development, make sure `ANDROID_HOME` or `ANDROID_SDK_ROOT` points to your Android SDK installation.
 
-The codebase has undergone comprehensive automated and physical verification:
+## 2. Clone the repository
 
-```bash
-# Execute full mobile test suite (16 suites, 82 assertions)
-cd mobile && npm test
+```
+git clone https://github.com/nikxso/klasio.git
+
+cd klasio
 ```
 
-### Mobile Test Suite Results (100% Passing)
+## 3. Start PostgreSQL using Docker
 
-| Test Suite | Coverage & Invariants Verified | Status |
-|---|---|---|
-| `test:storage` | SQLite schema, WAL mode, foreign keys, sync queue table constraints | **PASS** |
-| `test:perception` | Camera format policy, 1080p Tier 1 vs 720p Tier 2 selection, ML decoupled resolution | **PASS** |
-| `test:tracker` | TemporalCentroidTracker: monotonic IDs, IoU & centroid association, 400ms coasting | **PASS** |
-| `test:quality` | FaceQualityGate: size gating, aspect ratios, landmark presence, yaw/pitch/roll pose bounds | **PASS** |
-| `test:embedder` | EdgeFaceEmbedder: R^512 unit L2 normalization, ArcFace 5-point transform, determinism | **PASS** |
-| `test:matcher` | CosineGalleryMatcher: Top-1 match, Top-2 margin separation ($\ge 0.10$), multi-sample aggregation | **PASS** |
-| `test:accumulator` | ProgressiveCandidateAccumulator: observation rate deduplication, track lifecycle | **PASS** |
-| `test:enrollment` | GuidedFaceEnrollmentController: 3 diverse poses, pairwise consistency gate ($\ge 0.60$) | **PASS** |
-| `test:review` | AttendanceReviewController: manual toggle overrides, cohort segregation, zero auto-absent | **PASS** |
-| `test:sync` | AttendanceSyncWorker: SQLite pending queue, exponential retry, idempotent server dispatch | **PASS** |
-| `test:session` | ClassroomSessionIntegration: end-to-end multi-student classroom scanning simulation | **PASS** |
-| `test:gallery` | SessionScopedGallery: strictly bounded to section teaching assignment; zero cross-class leakage | **PASS** |
-| `test:student` | StudentRepository: local attendance caching, subject breakdown calculation | **PASS** |
-| `test:requests` | RequestRepository: grievance submission, check constraints, state transitions | **PASS** |
-| `test:nav` | Navigation Contracts: 4-tab Figma bottom bar layouts, role router, safe-area padding | **PASS** |
-| `test:workflow` | 18 Complete Workflow Scenarios: registration, multi-face gates, offline finalization, sync | **PASS** |
+The root `docker-compose.yml` provides a lightweight PostgreSQL service for local development.
 
-### Backend Test Suite Results (100% Passing)
-- **21 Test Suites Passing** across authentication, JWT scoping, teaching assignments, biometric profile enrollment, substitute delegations, and attendance synchronization.
-- Database migration integrity verified across PostgreSQL 16 schema.
+From the repository root:
 
----
+```
+docker compose up -d db
+```
 
-## 6. Quick Start & Demonstration Sequence
+Check the running container:
 
-### Prerequisites
-- Node.js v20+ / npm v10+
-- Python 3.12+ with `uv`
-- Android SDK 35 & ADB connected to physical Android device or emulator
-- PostgreSQL 16 (or Podman/Docker container `atten_postgres`)
+```
+docker compose ps
+```
 
-### 1. Launch Backend API Server
-```bash
+The development database uses these defaults:
+
+|Configuration|Default|
+|---|---|
+|Container|`atten_postgres`|
+|Database|`atten_db`|
+|Username|`atten_user`|
+|Password|`atten_password`|
+|Port|`5432`|
+
+These are development defaults only. Do not use them in production.
+
+The backend's default database connection matches this local Docker configuration, so no additional database URL configuration is necessary for the basic local setup.
+
+## 4. Set up the backend
+
+Open another terminal.
+
+```
 cd backend
-.venv/bin/uvicorn src.main:app --host 0.0.0.0 --port 8000
 ```
 
-### 2. Connect Physical Device (Moto G54) via ADB
-```bash
-# Reverse API port 8000 and Metro port 8081 over USB
+Install the backend dependencies:
+
+```
+uv sync --extra dev
+```
+
+This creates the project virtual environment and installs the application and development dependencies.
+
+### Initialize the database
+
+Apply the Alembic migrations:
+
+```
+uv run alembic upgrade head
+```
+
+For a fresh development database, initialize the access-control data:
+
+```
+uv run python scripts/seed_access_control.py
+```
+
+Add sample academic records and development users:
+
+```
+uv run python scripts/seed_catalog.py
+```
+
+Optional: Populate additional demonstration combinations and attendance data:
+
+```
+uv run python scripts/seed_rich_combinations.py
+```
+
+The seed scripts are intended for development and demonstration environments. Do not use their sample credentials or data in production.
+
+### Start the FastAPI server
+
+```
+uv run uvicorn src.main:app --host 0.0.0.0 --port 8000
+```
+
+The backend will be available at:
+
+- API: `http://localhost:8000`
+    
+- Swagger documentation: `http://localhost:8000/docs`
+    
+- Health check: `http://localhost:8000/health/ready`
+    
+
+Verify the backend:
+
+```
+curl http://localhost:8000/health/ready
+```
+
+The response should indicate that the API is ready and the database is connected.
+
+For development, you can append `--reload` to the Uvicorn command to reload the server when backend source files change.
+
+---
+
+# Running the mobile application
+
+Klasio uses Expo, React Native, VisionCamera, and a custom native Android perception module written in Kotlin.
+
+**Important:** Expo Go is not sufficient for running Klasio's full mobile application because the project depends on native modules and custom Android integration. You need a development build.
+
+## 1. Install mobile dependencies
+
+Open another terminal:
+
+```
+cd mobile
+
+npm ci
+```
+
+## 2. Generate the Android native project
+
+Klasio keeps its custom Kotlin implementation and model assets under:
+
+```
+mobile/native/android/
+```
+
+The custom Expo config plugin:
+
+```
+mobile/plugins/withDirectPerception.js
+```
+
+copies the native Kotlin implementation and model assets into the generated Android project and configures the ONNX Runtime dependency.
+
+Generate the Android project:
+
+```
+npx expo prebuild --platform android
+```
+
+This generates:
+
+```
+mobile/android/
+```
+
+The generated Android directory is ignored by Git and can be recreated from the Expo configuration and native project sources.
+
+Use `--clean` when you deliberately need to regenerate the native project from scratch:
+
+```
+npx expo prebuild --platform android --clean
+```
+
+Remember that `--clean` removes the existing generated Android project. Keep custom native source changes in `mobile/native/android/` and the Expo config plugin, not in generated files.
+
+## 3. Connect your Android device
+
+Enable USB debugging on your Android phone and connect it to your development machine.
+
+Verify the connection:
+
+```
+adb devices
+```
+
+Build and install the development application:
+
+```
+npx expo run:android
+```
+
+Expo generates the native application, compiles it, and installs it on the connected device.
+
+## 4. Connect the application to your local backend
+
+Klasio reads its backend URL from:
+
+```
+EXPO_PUBLIC_API_URL
+```
+
+For development builds, the application defaults to:
+
+```
+http://127.0.0.1:8000
+```
+
+When using a physical Android device over USB, forward the backend and Metro ports:
+
+```
 adb reverse tcp:8000 tcp:8000
 adb reverse tcp:8081 tcp:8081
 ```
 
-### 3. Launch Mobile Development Build
-```bash
-cd mobile
-npx expo start --localhost
+This allows the phone to access the development computer's local services.
+
+You can verify the forwarded ports with:
+
+```
+adb reverse --list
 ```
 
-### 4. Step-by-Step Evaluator Demo Sequence
+## 5. Start Expo / Metro
 
-1. **Launch App**: Open Klasio on the Moto G54. The login screen displays role selector options for Student, Faculty, and Admin.
-2. **Student Face Enrollment**:
-   - Tap **Student** (prefilled with `S3`, password `password`) $\rightarrow$ Tap **Sign in**.
-   - Navigate to **Profile** tab $\rightarrow$ Tap **Face ID**.
-   - Review the Biometric Privacy standards $\rightarrow$ Tap **I'm ready**.
-   - Follow the front-camera oval guide to capture 3 poses (`Look straight ahead`, `Turn slightly left`, `Turn slightly right`).
-   - The app aligns faces to ArcFace canonical geometry, generates genuine 512-D EdgeFace-XS embeddings, evaluates consistency ($\ge 0.60$), and uploads the template to PostgreSQL `student_face_profiles`.
-3. **Faculty Classroom Attendance Scanning**:
-   - Return to Profile $\rightarrow$ Tap **Sign out**.
-   - Select **Faculty** (`prof_alan`, password `password`) $\rightarrow$ Tap **Sign in**.
-   - On Faculty Dashboard, select course **Operating Systems (CSE 3A)**.
-   - Tap elevated center action **Scan Face** to launch the classroom perception viewfinder.
-   - Observe live camera tracking with bounding boxes, 5 facial landmarks, track IDs, and telemetry HUD.
-   - Point the camera at registered student faces; candidates are recognized and confirmed in real time.
-4. **Attendance Review & Finalization**:
-   - Tap **Review Attendance** to view the roster breakdown (Present vs Absent).
-   - Manually toggle any student's status with immediate UI feedback.
-   - Tap **Finalize Attendance** $\rightarrow$ Confirm attendance summary.
-   - The session is cryptographically hashed, recorded in SQLite, and synchronized to PostgreSQL `attendance_sessions`.
-5. **Offline Attendance & Subsequent Sync**:
-   - Disconnect USB / stop API server (`adb reverse --remove tcp:8000`).
-   - Finalize a new attendance session. Notice the badge: `"Session saved locally (Pending Sync)"`.
-   - Force-close and reopen the mobile app (`adb shell am force-stop com.klasio.app`).
-   - Navigate to Faculty Profile $\rightarrow$ Observe `Pending Sync Queue: 1 item`.
-   - Re-enable backend connectivity (`adb reverse tcp:8000 tcp:8000`) $\rightarrow$ Tap **Sync Now**.
-   - The queued session synchronizes idempotently with the backend.
+Once the development build is installed, start the Metro bundler from the `mobile/` directory:
+
+```
+npx expo start
+```
+
+Keep the backend and Metro terminals running while developing.
+
+**Linux note:** When using the USB `adb reverse` workflow, use plain `npx expo start` rather than `npx expo start --localhost`. The project’s development guide documents an IPv4/IPv6 binding issue with the localhost option on this setup.
+
+### Using a different backend URL
+
+You can override the development URL by creating `mobile/.env`:
+
+```
+EXPO_PUBLIC_API_URL=http://127.0.0.1:8000
+```
+
+For a phone connected over Wi-Fi instead of USB, use the development machine's reachable LAN address and make sure the backend is accessible through the network firewall.
+
+For release builds, configure a publicly reachable HTTPS backend URL. Localhost URLs are rejected by the application's production API configuration.
+
+Do not put passwords, private keys, or other secrets in `EXPO_PUBLIC_` variables. These values are included in the mobile application bundle.
 
 ---
 
-## 7. Submission Deliverables & Artifact References
+# Building the Android application
 
-- **Startup & Operations Runbook**: [`STARTUP_GUIDE.md`](file:///home/dope/Documents/atten/STARTUP_GUIDE.md)
-- **Architecture Guide**: [`PERCEPTION_GUIDE.md`](file:///home/dope/Documents/atten/PERCEPTION_GUIDE.md)
-- **Master Project Guide**: [`PROJECT_GUIDE.md`](file:///home/dope/Documents/atten/PROJECT_GUIDE.md)
-- **Physical Device Screenshots**:
-  - Login & Branding: [`screen_login.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_login.png)
-  - Student Profile & Privacy: [`screen_student_profile.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_student_profile.png)
-  - Student Guided Enrollment: [`screen_enrollment_intro.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_enrollment_intro.png), [`screen_enrollment_camera.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_enrollment_camera.png)
-  - Student Attendance & Grievance: [`screen_student_attendance.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_student_attendance.png), [`screen_student_requests.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_student_requests.png)
-  - Faculty Viewfinder & Telemetry: [`screen_scanner2.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_scanner2.png), [`screen_telemetry.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_telemetry.png)
-  - Faculty Review & Manual Overrides: [`screen_review_list.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_review_list.png), [`screen_all_marked.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_all_marked.png)
-  - Session Sealing & Synchronization: [`screen_finalized.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_finalized.png), [`screen_post_finalized.png`](file:///home/dope/.gemini/antigravity-cli/brain/db337338-fb65-42b1-9d5b-146a79219339/screen_post_finalized.png)
+You can compile standalone Android APKs locally using Gradle or use GitHub Actions to build them remotely.
+
+## 1. Local Android build
+
+Make sure the Android SDK, NDK, and JDK 17 are installed and configured.
+
+From the `mobile/` directory:
+
+```
+npm ci
+```
+
+Generate the Android project:
+
+```
+npx expo prebuild --platform android --clean
+```
+
+Move into the generated Android directory:
+
+```
+cd android
+```
+
+### Debug APK
+
+```
+./gradlew assembleDebug
+```
+
+Generated APK:
+
+```
+mobile/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Install it on a connected device:
+
+```
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Release APK
+
+Before building a release version, configure the backend URL.
+
+For example:
+
+```
+EXPO_PUBLIC_API_URL=https://your-backend-domain.example \
+./gradlew assembleRelease
+```
+
+Generated APK:
+
+```
+mobile/android/app/build/outputs/apk/release/app-release.apk
+```
+
+Install the generated APK:
+
+```
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+The release API URL must point to a reachable backend rather than `localhost` or `127.0.0.1`.
+
+# Docker deployment
+
+Klasio includes two Docker Compose configurations for different purposes.
+
+|Configuration|Purpose|
+|---|---|
+|`docker-compose.yml`|Local PostgreSQL database for development.|
+|`docker-compose.production.yml`|Full backend deployment with PostgreSQL, migrations, FastAPI, and Nginx.|
+
+## Development: Database only
+
+This is the recommended setup when you want to develop the mobile application and backend directly on your computer.
+
+Start PostgreSQL:
+
+```
+docker compose up -d db
+```
+
+Start the backend separately:
+
+```
+cd backend
+uv run uvicorn src.main:app --host 0.0.0.0 --port 8000
+```
+
+Stop the database container:
+
+```
+docker compose down
+```
+
+The named PostgreSQL volume is preserved when using `down` without `-v`.
+
+## Production-style deployment: Full Docker stack
+
+The production Compose configuration runs four services:
+
+|Service|Responsibility|
+|---|---|
+|`db`|PostgreSQL 16 database.|
+|`migration`|Executes Alembic migrations once before the API starts.|
+|`api`|FastAPI application.|
+|`proxy`|Nginx reverse proxy with request handling and rate limiting.|
+
+### 1. Prepare environment variables
+
+From the repository root:
+
+```
+cp .env.production.example .env
+```
+
+Generate a secure secret:
+
+```
+openssl rand -hex 32
+```
+
+Edit `.env` and replace the placeholders.
+
+At minimum, configure:
+
+- `POSTGRES_PASSWORD`
+    
+- `DATABASE_URL`
+    
+- `SECRET_KEY`
+    
+- `CORS_ORIGINS`
+    
+- `ENVIRONMENT`
+    
+- `DEBUG`
+    
+
+Make sure the PostgreSQL credentials in `DATABASE_URL` match the database configuration.
+
+Use explicit allowed origins rather than wildcard CORS settings in production.
+
+Never commit `.env` or production credentials.
+
+### 2. Validate the Compose configuration
+
+```
+docker compose -f docker-compose.production.yml \
+  --env-file .env config
+```
+
+Resolve any configuration or environment-variable errors before deployment.
+
+### 3. Build and start the services
+
+```
+docker compose -f docker-compose.production.yml \
+  --env-file .env up -d --build
+```
+
+The startup process:
+
+1. Starts PostgreSQL.
+    
+2. Waits for the database health check.
+    
+3. Runs the Alembic migration container.
+    
+4. Starts the FastAPI API after successful migrations.
+    
+5. Starts Nginx after the API becomes healthy.
+    
+
+### 4. Inspect containers and logs
+
+Check the running services:
+
+```
+docker compose -f docker-compose.production.yml \
+  --env-file .env ps
+```
+
+Inspect API logs:
+
+```
+docker compose -f docker-compose.production.yml \
+  --env-file .env logs -f api
+```
+
+Inspect migration logs:
+
+```
+docker compose -f docker-compose.production.yml \
+  --env-file .env logs migration
+```
+
+### 5. Verify deployment health
+
+The Compose configuration binds the API and proxy to local host interfaces.
+
+API:
+
+```
+curl http://127.0.0.1:8000/health/ready
+```
+
+Nginx proxy:
+
+```
+curl http://127.0.0.1:8001/health/ready
+```
+
+### 6. Stop the deployment
+
+```
+docker compose -f docker-compose.production.yml \
+  --env-file .env down
+```
+
+This stops the containers while preserving the named database volume.
+
+**Warning:** Using `down -v` removes the associated named volumes and can permanently delete database data. Back up your database before performing destructive cleanup.
+
+**Deployment note:** The supplied production Compose configuration is a deployment reference, not a turnkey public hosting setup. It binds service ports to loopback interfaces and expects an upstream TLS/reverse-proxy or tunnel arrangement. Configure your own domain, HTTPS termination, firewall, CORS origins, and production credentials before deploying it for an institution.
+
+---
+
+## Testing and verification
+
+Klasio includes automated mobile and backend tests.
+
+### Mobile tests
+
+From `mobile/`:
+
+```
+npm test
+```
+
+TypeScript validation:
+
+```
+npx tsc --noEmit
+```
+
+Lint:
+
+```
+npm run lint
+```
+
+### Backend tests
+
+From `backend/`:
+
+```
+uv sync --extra dev
+```
+
+Run the test suite:
+
+```
+uv run pytest
+```
+
+Run tests with coverage:
+
+```
+uv run pytest \
+  --cov=src \
+  --cov-report=term-missing \
+  --cov-fail-under=80
+```
+
+The CI workflow also validates PostgreSQL migrations, OpenAPI synchronization, mobile type checking, regression tests, and Docker Compose configuration.
+
+Test results should be rerun against the current source before using them as release claims.
+
+---
+
+## Project structure
+
+A simplified view of the repository:
+
+```
+klasio/
+│
+├── backend/
+│   ├── alembic/               # Database migrations
+│   ├── scripts/               # Seeding and maintenance scripts
+│   ├── src/                   # FastAPI application
+│   ├── tests/                 # Backend tests
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   └── uv.lock
+│
+├── mobile/
+│   ├── native/
+│   │   └── android/           # Custom Kotlin perception module and models
+│   ├── plugins/               # Expo config plugins
+│   ├── src/                   # React Native application
+│   ├── app.json
+│   └── package.json
+│
+├── nginx/                     # Reverse proxy configuration
+├── scripts/                   # Database backup and restore utilities
+├── media/
+│   └── readme/                # README screenshots
+│
+├── .github/
+│   └── workflows/             # CI, deployment and APK build workflows
+│
+├── docker-compose.yml
+├── docker-compose.production.yml
+├── README.md
+├── LICENSE
+├── NOTICE
+└── THIRD_PARTY_LICENSES.md
+```
+
+---
+
+
+## License
+
+Klasio is open-source software licensed under the **Apache License 2.0**.
+
+You are free to:
+
+- Use Klasio for personal, educational, institutional, and commercial purposes.
+    
+- Modify the source code and create your own versions.
+    
+- Fork, redistribute, and self-host the project.
+    
+- Integrate Klasio into other software and commercial products.
+    
+
+There are no licensing fees or royalties required for these permissions.
+
+When redistributing Klasio or derivative works, applicable original copyright, license, and attribution notices must be preserved in accordance with Apache 2.0.
+
+**Original project:** [github.com/nikxso/klasio](https://github.com/nikxso/klasio)
+
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the complete terms.
+
+Third-party libraries, machine learning models, pretrained weights, datasets, and other external components may carry separate licensing conditions. Refer to [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party licensing information.
+
+## Third-Party Models & Attribution
+
+Klasio uses third-party machine learning models for its on-device face detection and recognition pipeline.
+
+These models are developed and maintained by their respective authors and organizations. They are **not relicensed under Klasio's Apache License 2.0** and remain subject to their own licensing terms.
+
+|Model|Purpose|Original Source|License|
+|---|---|---|---|
+|YuNet|Face Detection|[OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)|MIT|
+|EdgeFace-XS|Face Recognition|[Idiap – EdgeFace](https://huggingface.co/Idiap/EdgeFace-XS-GAMMA)|CC BY-NC-SA 4.0|
+
+Please refer to the original repositories and model documentation for complete licensing terms, attribution requirements, and usage permissions.
+
+**Important:** The upstream EdgeFace-XS model is published under a non-commercial license. Commercial use or redistribution of the corresponding model weights requires appropriate additional permission or a separately licensed alternative. The exact provenance of Klasio's bundled ONNX conversion must also be verified.
+
+Klasio's Apache 2.0 license applies to the original project code and does not override third-party licensing restrictions.
+
+For additional dependency and attribution information, see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+---
+
+## Acknowledgements
+
+Klasio is built using open-source technologies and the work of their respective maintainers and contributors.
+
+We appreciate everyone who develops, tests, documents, and improves the open-source ecosystem that makes projects like Klasio possible.
+
+---
+
+**Klasio — Every class, in sync.**
+
+[GitHub Repository](https://github.com/nikxso/klasio) · [Report an Issue](https://github.com/nikxso/klasio/issues)
