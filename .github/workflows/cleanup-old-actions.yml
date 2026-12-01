@@ -31,10 +31,11 @@ jobs:
       - name: Delete older completed workflow runs
         uses: actions/github-script@v7
         env:
+          KEEP_LATEST_PER_WORKFLOW: ${{ inputs.keep_latest_per_workflow }}
           DRY_RUN: ${{ inputs.dry_run }}
         with:
           script: |
-            const keepLatest = Number(core.getInput("keep_latest_per_workflow"));
+            const keepLatest = Number(process.env.KEEP_LATEST_PER_WORKFLOW);
             const dryRun = String(process.env.DRY_RUN).trim().toLowerCase() === "true";
 
             if (!Number.isInteger(keepLatest) || keepLatest < 1) {
