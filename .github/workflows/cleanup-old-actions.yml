@@ -1,0 +1,136 @@
+name: Cleanup Old GitHub Actions Runs
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep_latest_per_workflow:
+        description: "Completed runs to retain per workflow (1 keeps only the newest)"
+        required: true
+        default: "1"
+        type: string
+      dry_run:
+        description: "Preview deletions without deleting anything"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cleanup-actions-history
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Remove superseded workflow runs and artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Delete older completed workflow runs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const keepLatest = Number(core.getInput("keep_latest_per_workflow"));
+            const dryRun = core.getBooleanInput("dry_run");
+
+            if (!Number.isInteger(keepLatest) || keepLatest < 1) {
+              core.setFailed("keep_latest_per_workflow must be an integer of at least 1.");
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const runs = await github.paginate(
+              github.rest.actions.listWorkflowRunsForRepo,
+              { owner, repo, per_page: 100 }
+            );
+
+            core.info(`Found ${runs.length} workflow runs.`);
+            core.info(`Retention: newest ${keepLatest} completed run(s) per workflow.`);
+            core.info(`Mode: ${dryRun ? "DRY RUN (no deletion)" : "DELETE"}.`);
+
+            const groups = new Map();
+            for (const run of runs) {
+              // Never delete this cleanup run or any queued/in-progress run.
+              if (run.id === context.runId || run.status !== "completed") continue;
+
+              const workflowKey = String(run.workflow_id ?? run.path ?? run.name);
+              if (!groups.has(workflowKey)) groups.set(workflowKey, []);
+              groups.get(workflowKey).push(run);
+            }
+
+            const toDelete = [];
+            const retained = [];
+
+            for (const [workflowKey, workflowRuns] of groups.entries()) {
+              workflowRuns.sort((a, b) => {
+                const aTime = Date.parse(a.run_started_at || a.created_at || 0);
+                const bTime = Date.parse(b.run_started_at || b.created_at || 0);
+                return bTime - aTime || b.id - a.id;
+              });
+
+              retained.push(...workflowRuns.slice(0, keepLatest));
+              toDelete.push(...workflowRuns.slice(keepLatest));
+
+              core.info(
+                `Workflow ${workflowKey}: retaining ${Math.min(keepLatest, workflowRuns.length)}, ` +
+                `deleting ${Math.max(0, workflowRuns.length - keepLatest)}.`
+              );
+            }
+
+            toDelete.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+
+            let deleted = 0;
+            const failures = [];
+
+            if (!dryRun) {
+              for (const run of toDelete) {
+                try {
+                  await github.rest.actions.deleteWorkflowRun({
+                    owner,
+                    repo,
+                    run_id: run.id
+                  });
+                  deleted += 1;
+                  core.info(`Deleted run #${run.run_number}: ${run.name} (${run.id})`);
+                } catch (error) {
+                  failures.push({ id: run.id, name: run.name, message: error.message });
+                  core.error(`Could not delete run ${run.id}: ${error.message}`);
+                }
+              }
+            }
+
+            const summary = [
+              "# GitHub Actions history cleanup",
+              "",
+              `- Repository: ${owner}/${repo}`,
+              `- Runs inspected: ${runs.length}`,
+              `- Completed runs retained: ${retained.length}`,
+              `- Older completed runs selected: ${toDelete.length}`,
+              `- Runs deleted: ${dryRun ? 0 : deleted}`,
+              `- Failed deletions: ${failures.length}`,
+              `- Mode: ${dryRun ? "DRY RUN" : "DELETE"}`,
+              "",
+              "## Retained newest runs",
+              ...retained.map(run =>
+                `- [${run.name} #${run.run_number}](${run.html_url}) — ${run.conclusion || run.status}`
+              ),
+              "",
+              "Deleting a workflow run also deletes its associated logs and artifacts."
+            ];
+
+            if (failures.length) {
+              summary.push("", "## Deletion failures");
+              summary.push(...failures.map(item => `- ${item.id} (${item.name}): ${item.message}`));
+            }
+
+            await core.summary.addRaw(summary.join("\n")).write();
+
+            if (failures.length) {
+              core.setFailed(`${failures.length} workflow run(s) could not be deleted.`);
+            } else if (dryRun) {
+              core.notice(`Dry run complete. ${toDelete.length} run(s) would be deleted.`);
+            } else {
+              core.notice(`Cleanup complete. Deleted ${deleted} old run(s).`);
+            }
