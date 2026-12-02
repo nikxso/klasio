@@ -12,8 +12,8 @@ This guide explains how to build an unsigned, standalone iOS device `.ipa` for *
 - **Workflow name in GitHub Actions**: `Build iOS Unsigned IPA (Sideloadly)`
 - **Trigger**: **Manual only** (`workflow_dispatch`). Pushing commits or opening PRs will **never** start an iOS build or consume macOS runner minutes.
 - **Runner & Toolchain**:
-  - Pinned runner: `macos-15` (Apple Silicon macOS Sequoia)
-  - Xcode: Xcode 16.x (selects `16.4` / highest `16.x` installed on `macos-15`)
+  - Pinned runner: `macos-26` (Apple Silicon macOS Tahoe)
+  - Xcode: Xcode 26.x (explicitly selects highest installed `26.x`, e.g. `26.6`, providing Swift >= 6.2 required by `ExpoModulesJSI`)
   - Node.js: `22` (`npm ci` from `mobile/package-lock.json`)
   - Native generation: `npx expo prebuild --platform ios --no-install` (non-destructive; no `--clean`)
   - CocoaPods: `pod install --repo-update` (`KlasioPerception`, `VisionCamera` with `$VCEnableFrameProcessors=true`, `onnxruntime-objc` `1.20.0`, `EXUpdates`, `react-native-worklets-core`)
