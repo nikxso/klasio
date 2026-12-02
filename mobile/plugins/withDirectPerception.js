@@ -196,22 +196,80 @@ function ensureAndroidFrameProcessorsDisabled(projectBuildGradle) {
   return `${projectBuildGradle}${extSnippet}`;
 }
 
+const IOS_ONNXRUNTIME_PODSPEC_DIR_SEGMENTS = [
+  'modules',
+  'klasio-perception',
+  'ios',
+  'vendor',
+  'onnxruntime',
+];
+
+function applyOnnxRuntimeMirrorToPodfile(podfileContent, podspecDirRel) {
+  const cleanedLines = podfileContent
+    .split('\n')
+    .filter(
+      (line) =>
+        !line.includes('$VCEnableFrameProcessors') &&
+        !line.includes('Mirrored ONNX Runtime') &&
+        !line.includes("pod 'onnxruntime-c'") &&
+        !line.includes("pod 'onnxruntime-objc'")
+    );
+
+  cleanedLines.unshift('$VCEnableFrameProcessors=true');
+
+  const mirrorSnippet = [
+    '  # Mirrored ONNX Runtime 1.20.0 podspecs (SHA-256 pinned GitHub Release assets)',
+    `  pod 'onnxruntime-c', :podspec => '${podspecDirRel}/onnxruntime-c.podspec.json'`,
+    `  pod 'onnxruntime-objc', :podspec => '${podspecDirRel}/onnxruntime-objc.podspec.json'`,
+  ];
+
+  const expoModulesIdx = cleanedLines.findIndex((line) =>
+    /^\s*use_expo_modules!\s*$/.test(line)
+  );
+  if (expoModulesIdx !== -1) {
+    cleanedLines.splice(expoModulesIdx + 1, 0, ...mirrorSnippet);
+    return cleanedLines.join('\n');
+  }
+
+  const targetIdx = cleanedLines.findIndex((line) =>
+    /^\s*target\s+['"][^'"]+['"]\s+do\s*$/.test(line)
+  );
+  if (targetIdx !== -1) {
+    cleanedLines.splice(targetIdx + 1, 0, ...mirrorSnippet);
+    return cleanedLines.join('\n');
+  }
+
+  throw new Error(
+    '[withDirectPerception/iOS] Unable to locate Podfile target block to inject ONNX Runtime mirror podspecs'
+  );
+}
+
 /**
- * Ensure Podfile enables VisionCamera Frame Processors on iOS and copy canonical ONNX
- * model assets from src/lab/models/ into ios/<ProjectName>/.
+ * Ensure Podfile enables VisionCamera Frame Processors and pins ONNX Runtime 1.20.0
+ * podspecs on iOS, and copy canonical ONNX model assets from src/lab/models/ into ios/<ProjectName>/.
  */
 async function configureIosPodfileAndModels(config) {
   const projectRoot = config.modRequest.projectRoot;
   const iosRoot = config.modRequest.platformProjectRoot;
   const projectName = config.modRequest.projectName || 'Klasio';
 
-  // 1. Enable VisionCamera Frame Processors in ios/Podfile without touching Android
+  const vendorPodspecDir = path.join(projectRoot, ...IOS_ONNXRUNTIME_PODSPEC_DIR_SEGMENTS);
+  for (const specName of ['onnxruntime-c.podspec.json', 'onnxruntime-objc.podspec.json']) {
+    const specPath = path.join(vendorPodspecDir, specName);
+    if (!fs.existsSync(specPath)) {
+      throw new Error(
+        `[withDirectPerception/iOS] Mirrored ONNX Runtime podspec missing at ${specPath}`
+      );
+    }
+  }
+  const podspecDirRel = path.relative(iosRoot, vendorPodspecDir).replace(/\\/g, '/');
+
+  // 1. Enable VisionCamera Frame Processors and mirrored ONNX Runtime podspecs in ios/Podfile without touching Android
   const podfilePath = path.join(iosRoot, 'Podfile');
   if (fs.existsSync(podfilePath)) {
-    let lines = fs.readFileSync(podfilePath, 'utf8').split('\n');
-    lines = lines.filter((line) => !line.includes('$VCEnableFrameProcessors'));
-    lines.unshift('$VCEnableFrameProcessors=true');
-    fs.writeFileSync(podfilePath, lines.join('\n'), 'utf8');
+    const original = fs.readFileSync(podfilePath, 'utf8');
+    const updated = applyOnnxRuntimeMirrorToPodfile(original, podspecDirRel);
+    fs.writeFileSync(podfilePath, updated, 'utf8');
   }
 
   // 2. Copy verified canonical ONNX models into ios/<projectName>/

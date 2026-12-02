@@ -116,7 +116,7 @@ jobs:
         with:
           path: |
             ~/Library/Caches/CocoaPods
-          key: cocoapods-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json', 'mobile/modules/klasio-perception/ios/KlasioPerception.podspec', 'mobile/plugins/withDirectPerception.js') }}
+          key: cocoapods-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json', 'mobile/modules/klasio-perception/ios/KlasioPerception.podspec', 'mobile/modules/klasio-perception/ios/vendor/onnxruntime/*.podspec.json', 'mobile/plugins/withDirectPerception.js') }}
           restore-keys: |
             cocoapods-${{ runner.os }}-
 
@@ -126,8 +126,12 @@ jobs:
           set -euo pipefail
           pod install --repo-update
           grep -q '^\$VCEnableFrameProcessors=true' Podfile
+          grep -q "pod 'onnxruntime-c', :podspec =>" Podfile
+          grep -q "pod 'onnxruntime-objc', :podspec =>" Podfile
           grep -q 'KlasioPerception' Podfile.lock
+          grep -q 'onnxruntime-c (1.20.0)' Podfile.lock
           grep -q 'onnxruntime-objc (1.20.0)' Podfile.lock
+          ! grep -q 'download.onnxruntime.ai' Podfile Podfile.lock
           grep -q 'VisionCamera' Podfile.lock
           test -f Klasio/yunet_2023mar.onnx
           test -f Klasio/edgeface_xs.onnx
