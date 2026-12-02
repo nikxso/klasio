@@ -1,5 +1,6 @@
 import ARKit
 import AVFoundation
+import CoreVideo
 import Foundation
 
 public enum TrueDepthCapabilityService {

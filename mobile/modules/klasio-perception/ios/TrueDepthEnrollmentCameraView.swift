@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import ExpoModulesCore
 import Foundation
 import UIKit
@@ -140,7 +141,7 @@ public final class KlasioTrueDepthCameraView: ExpoView, AVCaptureDataOutputSynch
       let vOut = AVCaptureVideoDataOutput()
       vOut.alwaysDiscardsLateVideoFrames = true
       vOut.videoSettings = [
-        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelBufferPixelFormatType_32BGRA),
+        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
       ]
       guard session.canAddOutput(vOut) else {
         session.commitConfiguration()
