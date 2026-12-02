@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import ExpoModulesCore
 import Foundation
 import UIKit

@@ -329,6 +329,7 @@ test('iOS Perception & Biometric Reference Parity Suite', async (t) => {
       path.resolve(process.cwd(), 'modules/klasio-perception/ios/TrueDepthEnrollmentCameraView.swift'),
       'utf8'
     );
+    assert.match(trueDepthViewSrc, /^import CoreVideo$/m);
     assert.match(trueDepthViewSrc, /KlasioFrameStore\.shared\.clear\(\)/);
     assert.match(trueDepthViewSrc, /rgbDepthTimestampDeltaMs/);
 
