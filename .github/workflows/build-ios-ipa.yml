@@ -29,7 +29,7 @@ concurrency:
 jobs:
   build-ios-ipa:
     name: Build Unsigned iOS Device IPA (${{ inputs.configuration }})
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     permissions:
       contents: read
@@ -40,34 +40,75 @@ jobs:
         with:
           ref: ${{ inputs.branch || github.ref }}
 
-      - name: Select and verify Xcode 16 toolchain
+      - name: Select and verify Xcode 26 toolchain (Swift >= 6.2)
         id: xcode
         run: |
           set -euo pipefail
           SELECTED_XCODE=""
-          for candidate in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.app; do
+          for candidate in \
+            /Applications/Xcode_26.6.app \
+            /Applications/Xcode_26.5.app \
+            /Applications/Xcode_26.4.1.app \
+            /Applications/Xcode_26.4.app \
+            /Applications/Xcode_26.3.app \
+            /Applications/Xcode_26.2.app \
+            /Applications/Xcode_26.1.1.app \
+            /Applications/Xcode_26.0.1.app \
+            /Applications/Xcode_26.app; do
             if [[ -d "$candidate" ]]; then
               SELECTED_XCODE="$candidate"
               break
             fi
           done
           if [[ -z "$SELECTED_XCODE" ]]; then
-            SELECTED_XCODE="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            SELECTED_XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
-          if [[ -n "$SELECTED_XCODE" ]]; then
-            sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+          if [[ -z "$SELECTED_XCODE" || ! -d "${SELECTED_XCODE}/Contents/Developer" ]]; then
+            echo "FAIL: No Xcode 26.x installation found under /Applications/Xcode_26*.app." >&2
+            ls -d /Applications/Xcode*.app 2>/dev/null >&2 || true
+            exit 1
           fi
+
+          sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+          echo "DEVELOPER_DIR=${SELECTED_XCODE}/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="${SELECTED_XCODE}/Contents/Developer"
 
           echo "Developer dir: $(xcode-select -p)"
           xcodebuild -version
           XCODE_VER="$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g; s/ *$//')"
+          XCODE_NUM="$(xcodebuild -version | awk '/^Xcode / {print $2; exit}')"
+          XCODE_MAJOR="${XCODE_NUM%%.*}"
+          if [[ -z "$XCODE_NUM" || "$XCODE_MAJOR" -lt 26 ]]; then
+            echo "FAIL: Selected Xcode '$XCODE_VER' does not satisfy Xcode >= 26." >&2
+            exit 1
+          fi
+
           IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          if [[ -z "$IOS_SDK_VER" ]]; then
+            echo "FAIL: iphoneos SDK is unavailable in ${SELECTED_XCODE}." >&2
+            exit 1
+          fi
           echo "iOS SDK version: $IOS_SDK_VER"
-          swift --version
+
+          SWIFT_OUT="$(swift --version)"
+          echo "$SWIFT_OUT"
+          SWIFT_VER="$(printf '%s\n' "$SWIFT_OUT" | sed -nE 's/.*Apple Swift version ([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' | head -n 1)"
+          if [[ -z "$SWIFT_VER" ]]; then
+            echo "FAIL: Unable to parse Swift version from: $SWIFT_OUT" >&2
+            exit 1
+          fi
+          SWIFT_MAJOR="$(printf '%s' "$SWIFT_VER" | cut -d. -f1)"
+          SWIFT_MINOR="$(printf '%s' "$SWIFT_VER" | cut -d. -f2)"
+          if (( SWIFT_MAJOR < 6 || (SWIFT_MAJOR == 6 && SWIFT_MINOR < 2) )); then
+            echo "FAIL: Swift $SWIFT_VER is older than required Swift 6.2 (for ExpoModulesJSI)." >&2
+            exit 1
+          fi
+
           pod --version
 
           echo "xcode_version=$XCODE_VER" >> "$GITHUB_OUTPUT"
           echo "ios_sdk_version=$IOS_SDK_VER" >> "$GITHUB_OUTPUT"
+          echo "swift_version=$SWIFT_VER" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -235,6 +276,7 @@ jobs:
           IPA_SIZE_HUMAN: ${{ steps.package.outputs.ipa_size_human }}
           XCODE_VERSION: ${{ steps.xcode.outputs.xcode_version }}
           IOS_SDK_VERSION: ${{ steps.xcode.outputs.ios_sdk_version }}
+          SWIFT_VERSION: ${{ steps.xcode.outputs.swift_version }}
           BUILD_CONFIG: ${{ inputs.configuration }}
           INPUT_BRANCH: ${{ inputs.branch }}
         run: |
@@ -256,9 +298,10 @@ jobs:
               commitSha: process.env.COMMIT_SHA,
               branch: process.env.BRANCH_NAME,
               buildTimestampUtc: process.env.BUILD_TS,
-              runnerImage: "macos-15",
+              runnerImage: "macos-26",
               xcodeVersion: process.env.XCODE_VERSION,
               iosSdkVersion: process.env.IOS_SDK_VERSION,
+              swiftVersion: process.env.SWIFT_VERSION,
               iosDeploymentTarget: "16.4",
               buildConfiguration: process.env.BUILD_CONFIG,
               sdk: "iphoneos",
@@ -309,7 +352,7 @@ jobs:
           - **Bundle Identifier**: `com.klasio.app`
           - **Configuration / SDK / Arch**: `${{ inputs.configuration }}` / `iphoneos` / `arm64`
           - **Deployment Target**: `iOS 16.4`
-          - **Xcode**: `${{ steps.xcode.outputs.xcode_version }}` (iOS SDK `${{ steps.xcode.outputs.ios_sdk_version }}`)
+          - **Xcode**: `${{ steps.xcode.outputs.xcode_version }}` (Swift `${{ steps.xcode.outputs.swift_version }}`, iOS SDK `${{ steps.xcode.outputs.ios_sdk_version }}`)
           - **Commit SHA**: `${{ steps.metadata.outputs.commit_sha }}`
           - **Timestamp (UTC)**: `${{ steps.metadata.outputs.build_ts }}`
           - **IPA Size**: `${{ steps.package.outputs.ipa_size_human }}` (`${{ steps.package.outputs.ipa_size_bytes }}` bytes)
