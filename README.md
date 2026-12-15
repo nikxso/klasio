@@ -16,11 +16,10 @@ It combines on-device face recognition, mobile attendance management, academic a
 - **Guided face enrollment:** Students register their biometric templates through a guided enrollment experience.
     
 - **Institution-focused architecture:** Academic structures, teaching assignments, institutional access control, and attendance records are part of the platform.
-
-
-   <img width="765" height="1024" alt="Gemini_Generated_Image_cq1yducq1yducq1y" src="https://github.com/user-attachments/assets/a33139f4-bd3f-4c42-a0c2-e0ee7d80735c" />
-    <img width="765" height="1024" alt="Gemini_Generated_Image_yq4fa3yq4fa3yq4f" src="https://github.com/user-attachments/assets/8c68236b-b973-44ec-8441-e51ba154ad53" />
-    <img width="765" height="1024" alt="10525067-397a-4081-b1ed-ae79077a40dd" src="https://github.com/user-attachments/assets/5469df15-cab3-4eac-b677-5270f7bd7552" />
+- 
+<img width="765" height="1024" alt="1000035461" src="https://github.com/user-attachments/assets/1ef93fc7-2a02-47c1-9437-43452bd5249c" />
+<img width="1792" height="2400" alt="1000035462" src="https://github.com/user-attachments/assets/800520e6-8144-4833-8a03-206b3f4a1633" />
+<img width="1792" height="2400" alt="1000035463" src="https://github.com/user-attachments/assets/342001e2-76ca-40ca-ad7d-bf10a905ce27" />
 
 ## Technology stack
 
