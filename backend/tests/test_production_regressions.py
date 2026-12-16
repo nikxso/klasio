@@ -355,3 +355,57 @@ async def test_backfill_missing_role_scopes_idempotent(
 
     second_count = await backfill_missing_role_scopes(db_session)
     assert second_count == 0
+
+
+@pytest.mark.asyncio
+async def test_revoke_user_role_multi_role_no_500_and_faculty_directory_access(
+    async_client: AsyncClient, db_session: AsyncSession
+):
+    """Regression: revoking a role on multi-role user does not 500, and DEPARTMENT_HEAD faculty can read directory."""
+    _, inst_uuid = await setup_admin_headers(async_client, db_session)
+
+    fac_res = await async_client.post(
+        "/api/v1/admin/users",
+        json={
+            "full_name": "Multi Role Faculty",
+            "email": f"multi_fac_{uuid.uuid4().hex[:6]}@klasio.edu",
+            "institutional_id": f"FAC-MR-{uuid.uuid4().hex[:6]}",
+            "password": "Password123!",
+            "role": "FACULTY",
+        },
+    )
+    assert fac_res.status_code == 201
+    fac = fac_res.json()
+    fac_id = fac["id"]
+
+    # Add two roles: CLASS_ADVISOR and DEPARTMENT_HEAD
+    for code in ("CLASS_ADVISOR", "DEPARTMENT_HEAD"):
+        grant = await async_client.post(
+            f"/api/v1/admin/users/{fac_id}/roles",
+            json={"role_code": code, "reason": "Multi-role test"},
+        )
+        assert grant.status_code == 200
+
+    # Revoke CLASS_ADVISOR cleanly (previously crashed with NotImplementedError 500)
+    rev = await async_client.delete(f"/api/v1/admin/users/{fac_id}/roles/CLASS_ADVISOR")
+    assert rev.status_code == 200
+    assert "CLASS_ADVISOR" not in rev.json()["roles"]
+    assert "FACULTY" in rev.json()["roles"]
+
+    # Faculty holding DEPARTMENT_HEAD can list users & faculty assignments
+    fac_token = create_access_token(
+        subject=fac_id,
+        role="FACULTY",
+        institutional_id=fac["identifier"],
+    )
+    users_res = await async_client.get(
+        "/api/v1/admin/users?role=student",
+        headers={"Authorization": f"Bearer {fac_token}"},
+    )
+    assert users_res.status_code == 200
+
+    assign_res = await async_client.get(
+        f"/api/v1/admin/faculty/{fac_id}/assignments",
+        headers={"Authorization": f"Bearer {fac_token}"},
+    )
+    assert assign_res.status_code == 200

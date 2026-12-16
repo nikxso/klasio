@@ -19,6 +19,7 @@ import {
   ChevronRight,
   CheckCircle2,
   Server,
+  GraduationCap,
 } from 'lucide-react-native';
 
 import { Screen, Card, Chip, IconBubble, Avatar, Sheet, Button, AccessRestrictedView } from '@/components/ui/kit';
@@ -165,28 +166,54 @@ export default function AdminSettingsScreen() {
         </View>
       </View>
 
-      {SessionStore.canScanAttendance() && (
-        <Pressable
-          onPress={() => router.push('/(faculty)/session/select-context' as any)}
-          style={({ pressed }) => [
-            styles.workspaceSwitcherCard,
-            pressed && { opacity: 0.85, transform: [{ scale: 0.99 }] },
-          ]}
-        >
-          <View style={styles.infoRow}>
-            <IconBubble icon={ScanFace} tone="lilac" size={40} />
-            <View style={styles.infoCol}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Text style={styles.infoTitle}>Take Attendance Scanner</Text>
-                <Chip tone="lilac">Teaching</Chip>
+      {(SessionStore.canScanAttendance() || SessionStore.hasAnyRole(['FACULTY', 'TEACHING_ASSISTANT', 'CLASS_ADVISOR'])) && (
+        <>
+          {SessionStore.canScanAttendance() && (
+            <Pressable
+              onPress={() => router.push('/(faculty)/session/select-context' as any)}
+              style={({ pressed }) => [
+                styles.workspaceSwitcherCard,
+                pressed && { opacity: 0.85, transform: [{ scale: 0.99 }] },
+              ]}
+            >
+              <View style={styles.infoRow}>
+                <IconBubble icon={ScanFace} tone="lilac" size={40} />
+                <View style={styles.infoCol}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Text style={styles.infoTitle}>Take Attendance Scanner</Text>
+                    <Chip tone="lilac">Teaching</Chip>
+                  </View>
+                  <Text style={styles.infoSubtitle}>
+                    Launch on-device camera perception to verify attendance
+                  </Text>
+                </View>
+                <ChevronRight size={18} color={Colors.lilac} />
               </View>
-              <Text style={styles.infoSubtitle}>
-                Launch on-device camera perception to verify attendance
-              </Text>
+            </Pressable>
+          )}
+
+          <Pressable
+            onPress={() => router.replace('/(faculty)/(tabs)' as any)}
+            style={({ pressed }) => [
+              styles.workspaceSwitcherCard,
+              pressed && { opacity: 0.85, transform: [{ scale: 0.99 }] },
+            ]}
+          >
+            <View style={styles.infoRow}>
+              <IconBubble icon={GraduationCap} tone="forest" size={40} />
+              <View style={styles.infoCol}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Text style={styles.infoTitle}>Faculty & Teaching Workspace</Text>
+                  <Chip tone="forest">Workspace</Chip>
+                </View>
+                <Text style={styles.infoSubtitle}>
+                  Open Faculty Home, classes, attendance reports, and requests
+                </Text>
+              </View>
+              <ChevronRight size={18} color={Colors.forest} />
             </View>
-            <ChevronRight size={18} color={Colors.lilac} />
-          </View>
-        </Pressable>
+          </Pressable>
+        </>
       )}
 
       {user?.roleAssignments && user.roleAssignments.length > 0 && (

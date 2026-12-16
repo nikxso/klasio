@@ -292,6 +292,23 @@ export default function AdminHomeScreen() {
             <ChevronRight size={18} color={Colors.soft} />
           </Card>
         )}
+
+        {(SessionStore.canScanAttendance() || SessionStore.hasAnyRole(['FACULTY', 'TEACHING_ASSISTANT', 'CLASS_ADVISOR'])) && (
+          <Card
+            onPress={() => router.replace('/(faculty)/(tabs)' as any)}
+            style={styles.attentionCard}
+            accessibilityRole="button"
+            accessibilityLabel="Open Faculty Workspace"
+            accessibilityHint="Switch to teaching classes, attendance scanning, reports, and requests"
+          >
+            <IconBubble icon={GraduationCap} tone="apricot" size={40} />
+            <View style={styles.attentionTextCol}>
+              <Text style={styles.attentionTitle}>Faculty & Teaching Workspace</Text>
+              <Text style={styles.attentionSub}>Classes, attendance scanner, reports, and student requests</Text>
+            </View>
+            <ChevronRight size={18} color={Colors.soft} />
+          </Card>
+        )}
       </View>
 
       {/* Face ID Fast Approvals List */}

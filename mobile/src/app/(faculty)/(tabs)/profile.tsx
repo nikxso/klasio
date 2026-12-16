@@ -153,10 +153,33 @@ export default function FacultyProfileScreen() {
       {/* Institutional & Departmental Management Tools (Unified UX - No Workspace Switching) */}
       {(SessionStore.canManagePeople() ||
         SessionStore.canManageAcademics() ||
-        SessionStore.canManageDelegations()) && (
+        SessionStore.canManageDelegations() ||
+        SessionStore.canManageSettings()) && (
         <>
           <Text style={styles.sectionHeader}>Departmental & Institutional Oversight</Text>
           <Card style={styles.cardGroup}>
+            {(SessionStore.canManageSettings() ||
+              SessionStore.hasAnyRole(['ADMIN', 'INSTITUTION_OWNER', 'CENTRAL_INSTITUTION_ADMIN', 'CAMPUS_ADMIN'])) && (
+              <>
+                <Pressable
+                  onPress={() => router.replace('/(admin)/(tabs)' as any)}
+                  style={({ pressed }) => [styles.actionRow, pressed && { opacity: 0.7 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Institutional Admin Console"
+                  accessibilityHint="Switch to the institutional administration dashboard and settings"
+                >
+                  <View style={styles.actionLeft}>
+                    <IconBubble icon={ShieldCheck} tone="forest" size={36} />
+                    <View>
+                      <Text style={styles.actionTitle}>Institutional Admin Console</Text>
+                      <Text style={styles.actionSubtitle}>Dashboard overview, policies, and system settings</Text>
+                    </View>
+                  </View>
+                  <ChevronRight size={18} color={Colors.soft} />
+                </Pressable>
+                <View style={styles.divider} />
+              </>
+            )}
             {SessionStore.canManagePeople() && (
               <>
                 <Pressable

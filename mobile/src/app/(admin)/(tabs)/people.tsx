@@ -876,9 +876,12 @@ export default function AdminPeopleScreen() {
         if (targetRole === 'FACULTY') {
           loadFacultyAssignments(selectedUser.id);
         }
+      } else {
+        const errorMsg = await extractErrorMessage(res, 'Failed to update user role');
+        Alert.alert('Role Update Failed', errorMsg);
       }
-    } catch (e) {
-      console.warn('Update role error:', e);
+    } catch (e: any) {
+      Alert.alert('Role Update Failed', e?.message || 'Network error');
     } finally {
       setRoleUpdating(false);
     }
@@ -954,9 +957,12 @@ export default function AdminPeopleScreen() {
           roles: updatedUser.roles,
         });
         await loadDirectory();
+      } else {
+        const errorMsg = await extractErrorMessage(res, 'Failed to revoke role');
+        Alert.alert('Remove Role Failed', errorMsg);
       }
-    } catch (e) {
-      console.warn('Revoke role error:', e);
+    } catch (e: any) {
+      Alert.alert('Remove Role Failed', e?.message || 'Network error');
     } finally {
       setRoleUpdating(false);
     }

@@ -7,8 +7,9 @@ from sqlalchemy import func, select, and_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.exceptions import EntityNotFoundError, OutOfScopeError, ConflictError
+from src.core.exceptions import EntityNotFoundError, OutOfScopeError, ConflictError, UnauthorizedRoleError
 from src.core.permissions import require_admin, require_permission, resolve_tenant_and_membership, get_current_user
+from src.services.authorization_evaluator import AuthorizationEvaluator
 from src.core.security import get_password_hash
 from src.database import get_db_session
 from src.models.access_control import (
@@ -1167,34 +1168,68 @@ class DepartmentOverviewItem(BaseModel):
     subjects_count: int
 
 
+async def _require_people_directory_access(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> User:
+    """Allow institutional admins and department/enrollment/records staff to read directory."""
+    if current_user.role == UserRole.ADMIN:
+        return current_user
+    inst_id, _ = await resolve_tenant_and_membership(request, current_user, db)
+    evaluator = AuthorizationEvaluator(db)
+    for perm in (
+        "membership.view",
+        "role_assignment.view",
+        "student_records.update",
+        "student_enrollment.create",
+        "academic_structure.view",
+    ):
+        decision = await evaluator.evaluate(
+            actor_user_id=current_user.id,
+            permission_code=perm,
+            institution_id=inst_id,
+        )
+        if decision.allowed:
+            return current_user
+    raise UnauthorizedRoleError(
+        "Viewing the people directory requires membership, enrollment, or academic management permissions."
+    )
+
+
 @router.get("/users", response_model=List[AdminUserListItem], summary="List users with role and search filters")
 async def list_admin_users(
     role: Optional[str] = Query(None, description="Filter by role: student, faculty, admin"),
     q: Optional[str] = Query(None, description="Search text against user full name"),
     db: AsyncSession = Depends(get_db_session),
-    admin_user: User = Depends(require_admin),
+    admin_user: User = Depends(_require_people_directory_access),
 ):
     inst_id, _ = await resolve_tenant_and_membership(None, admin_user, db)
 
-    # 1. Fetch active role assignments directly for this institution
+    # 1. Fetch active and revoked role assignments directly for this institution
     now = datetime.now(timezone.utc)
     ra_stmt = (
         select(RoleAssignment)
         .options(selectinload(RoleAssignment.role_template))
         .where(
             RoleAssignment.institution_id == inst_id,
-            RoleAssignment.status == AssignmentStatus.ACTIVE,
+            RoleAssignment.status.in_([AssignmentStatus.ACTIVE, AssignmentStatus.REVOKED]),
         )
     )
     all_ras = (await db.execute(ra_stmt)).scalars().all()
     membership_roles: Dict[uuid.UUID, List[str]] = {}
+    membership_revoked_roles: Dict[uuid.UUID, set] = {}
     for ra in all_ras:
-        if ra.valid_until is None or ra.valid_until > now:
-            code = ra.role_template.code if ra.role_template else None
-            if code:
+        code = ra.role_template.code if ra.role_template else None
+        if not code:
+            continue
+        if ra.status == AssignmentStatus.ACTIVE:
+            if ra.valid_until is None or ra.valid_until > now:
                 roles_list = membership_roles.setdefault(ra.membership_id, [])
                 if code not in roles_list:
                     roles_list.append(code)
+        elif ra.status == AssignmentStatus.REVOKED:
+            membership_revoked_roles.setdefault(ra.membership_id, set()).add(code)
 
     # Fetch memberships for this institution
     mem_stmt = (
@@ -1217,7 +1252,8 @@ async def list_admin_users(
     for u in users:
         membership = user_to_membership.get(u.id)
         active_roles: List[str] = list(membership_roles.get(membership.id, [])) if membership else []
-        if u.role and u.role.value not in active_roles:
+        revoked_set = membership_revoked_roles.get(membership.id, set()) if membership else set()
+        if u.role and u.role.value not in active_roles and (not active_roles or u.role.value not in revoked_set):
             active_roles.append(u.role.value)
 
         # Apply multi-role filter if specified
@@ -1565,15 +1601,18 @@ async def revoke_user_role(
         alias = ROLE_ALIASES.get(target_code)
         target_codes = {target_code, alias} if alias else {target_code}
 
+        tpl_targets = (await db.execute(select(RoleTemplate).where(RoleTemplate.code.in_(target_codes)))).scalars().all()
+        matching_tpl_ids = {t.id for t in tpl_targets}
+
         # Revoke matching role assignments
         for ra in (membership.role_assignments or []):
-            if ((ra.role_template and ra.role_template.code in target_codes) or ra.role_template_id in (
-                select(RoleTemplate.id).where(RoleTemplate.code.in_(target_codes)).scalar_subquery()
-            )) and ra.status == AssignmentStatus.ACTIVE:
+            if (
+                (ra.role_template and ra.role_template.code in target_codes)
+                or (ra.role_template_id in matching_tpl_ids)
+            ) and ra.status == AssignmentStatus.ACTIVE:
                 ra.status = AssignmentStatus.REVOKED
                 ra.reason = f"Revoked {target_code} role via Admin Console"
         # Also direct query update to be completely certain
-        tpl_targets = (await db.execute(select(RoleTemplate).where(RoleTemplate.code.in_(target_codes)))).scalars().all()
         for tpl_target in tpl_targets:
             direct_ras = (await db.execute(
                 select(RoleAssignment).where(
@@ -1589,10 +1628,14 @@ async def revoke_user_role(
 
     # Query remaining active roles
     active_roles: List[str] = []
+    remaining_ras: List[RoleAssignment] = []
     if membership:
         ra_stmt = (
             select(RoleAssignment)
-            .options(selectinload(RoleAssignment.role_template))
+            .options(
+                selectinload(RoleAssignment.role_template),
+                selectinload(RoleAssignment.scopes),
+            )
             .where(
                 RoleAssignment.membership_id == membership.id,
                 RoleAssignment.status == AssignmentStatus.ACTIVE,
@@ -1602,13 +1645,19 @@ async def revoke_user_role(
         now = datetime.now(timezone.utc)
         for ra in all_ras:
             if ra.valid_until is None or ra.valid_until > now:
+                remaining_ras.append(ra)
                 code = ra.role_template.code if ra.role_template else None
                 if code and code not in active_roles:
                     active_roles.append(code)
 
-    if not active_roles and user.role and user.role.value != role_code.strip().upper():
+    if membership and user.role and user.role.value in target_codes and remaining_ras:
+        from src.api.v1.auth import compute_legacy_role
+        user.role = compute_legacy_role(user, remaining_ras)
+        await db.flush()
+
+    if not active_roles and user.role and user.role.value not in target_codes:
         active_roles.append(user.role.value)
-    elif user.role and user.role.value not in active_roles and user.role.value != role_code.strip().upper():
+    elif user.role and user.role.value not in active_roles and user.role.value not in target_codes:
         active_roles.append(user.role.value)
 
     subtitle_roles = ", ".join(r.replace("_", " ").title() for r in active_roles) if active_roles else user.role.value.capitalize()
@@ -1655,8 +1704,8 @@ async def update_user_role(
         tpl_stmt = select(RoleTemplate).where(RoleTemplate.code == payload.role.value)
         tpl = (await db.execute(tpl_stmt)).scalar_one_or_none()
         if tpl:
-            existing = any(ra.role_template_id == tpl.id and ra.status == AssignmentStatus.ACTIVE for ra in membership.role_assignments)
-            if not existing:
+            existing_ra = next((ra for ra in membership.role_assignments if ra.role_template_id == tpl.id and ra.status == AssignmentStatus.ACTIVE), None)
+            if not existing_ra:
                 new_ra = RoleAssignment(
                     institution_id=inst_id,
                     membership_id=membership.id,
@@ -1675,6 +1724,21 @@ async def update_user_role(
                 )
                 await db.flush()
                 await db.refresh(membership)
+            else:
+                has_scope = (
+                    await db.execute(
+                        select(RoleAssignmentScope.id).where(RoleAssignmentScope.role_assignment_id == existing_ra.id).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if not has_scope:
+                    db.add(
+                        RoleAssignmentScope(
+                            role_assignment_id=existing_ra.id,
+                            institution_id=inst_id,
+                            scope_type=RoleScopeType.INSTITUTION,
+                        )
+                    )
+                    await db.flush()
 
     refreshed_mem = (await db.execute(mem_stmt)).scalar_one_or_none()
     now = datetime.now(timezone.utc)
@@ -1860,7 +1924,7 @@ async def delete_admin_user(
 async def get_faculty_assignments(
     faculty_id: uuid.UUID,
     db: AsyncSession = Depends(get_db_session),
-    admin_user: User = Depends(require_admin),
+    admin_user: User = Depends(require_permission("teaching_assignment.view")),
 ):
     stmt = (
         select(TeachingAssignment)
