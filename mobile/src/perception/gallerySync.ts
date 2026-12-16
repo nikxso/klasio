@@ -11,7 +11,7 @@ import type { AttendanceSessionScope, StudentReferenceProfile } from './contract
 import { SessionScopedFaceGallery } from '../lab/adapters/gallery/SessionScopedGallery.ts';
 import type { CachedEmbedding } from '../storage/rosterRepository.ts';
 import { RosterRepository } from '../storage/rosterRepository.ts';
-import { API_BASE_URL } from '../config/api.ts';
+import { API_BASE_URL, authenticatedFetch } from '../config/api.ts';
 
 export interface BackendGalleryTemplate {
   student_user_id: string;
@@ -96,7 +96,7 @@ export class GallerySyncService {
     }
   ): Promise<GallerySyncResult> {
     const baseUrl = options?.baseUrl || API_BASE_URL;
-    const fetchFn = options?.customFetch || fetch;
+    const fetchFn = options?.customFetch || authenticatedFetch;
 
     let url = `${baseUrl}/api/v1/faculty/assignments/${teachingAssignmentId}/gallery`;
     if (options?.sessionDate) {

@@ -6,7 +6,7 @@ import { BookOpen, ChevronRight, Users, Sparkles, AlertCircle, RefreshCw, BarCha
 import { Screen, Card, Ring, Chip, Button, SectionTitle, IconBubble, SkeletonList } from '@/components/ui/kit';
 import { Colors } from '@/theme/tokens';
 import { RosterRepository } from '@/storage/rosterRepository';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 
 export interface TeachingAssignmentUI {
@@ -34,9 +34,8 @@ export default function FacultyAssignmentsScreen() {
     try {
       const token = SessionStore.getToken();
       if (!token) return;
-      const res = await fetch(`${API_BASE_URL}/api/v1/faculty/assignments`, {
+      const res = await authenticatedFetch('/api/v1/faculty/assignments', {
         headers: {
-          Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
       });

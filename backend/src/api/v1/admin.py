@@ -335,10 +335,17 @@ async def create_term(
     db: AsyncSession = Depends(get_db_session),
     admin_user: User = Depends(require_permission("academic_structure.create")),
 ):
+    code_clean = payload.code.strip().upper()
+    existing = (
+        await db.execute(select(AcademicTerm).where(AcademicTerm.code == code_clean))
+    ).scalar_one_or_none()
+    if existing:
+        raise ConflictError(f"Academic term with code '{code_clean}' already exists.")
+
     term = AcademicTerm(
-        code=payload.code,
-        name=payload.name,
-        academic_year=payload.academic_year,
+        code=code_clean,
+        name=payload.name.strip(),
+        academic_year=payload.academic_year.strip(),
         start_date=payload.start_date,
         end_date=payload.end_date,
         status=payload.status,
@@ -369,8 +376,21 @@ async def create_subject(
     db: AsyncSession = Depends(get_db_session),
     admin_user: User = Depends(require_permission("academic_structure.create")),
 ):
+    dept = (await db.execute(select(Department).where(Department.id == payload.department_id))).scalar_one_or_none()
+    if not dept:
+        raise EntityNotFoundError(f"Department {payload.department_id} not found")
+
+    code_clean = payload.code.strip().upper()
+    dup_stmt = select(Subject).where(
+        Subject.institution_id == dept.institution_id,
+        Subject.code == code_clean,
+    )
+    if (await db.execute(dup_stmt)).scalar_one_or_none():
+        raise ConflictError(f"Subject with code '{code_clean}' already exists in this institution.")
+
     subject = Subject(
-        code=payload.code.strip().upper(),
+        institution_id=dept.institution_id,
+        code=code_clean,
         name=payload.name.strip(),
         department_id=payload.department_id,
         credits=payload.credits,
@@ -398,12 +418,12 @@ async def update_subject(
     if payload.code is not None:
         new_code = payload.code.strip().upper()
         exist_stmt = select(Subject).where(
-            Subject.department_id == subj.department_id,
+            Subject.institution_id == subj.institution_id,
             Subject.code == new_code,
             Subject.id != subject_id,
         )
         if (await db.execute(exist_stmt)).scalar_one_or_none():
-            raise ConflictError(f"Subject code '{new_code}' already exists in this department")
+            raise ConflictError(f"Subject code '{new_code}' already exists in this institution")
         subj.code = new_code
 
     if payload.name is not None:
@@ -510,12 +530,39 @@ async def create_section(
     db: AsyncSession = Depends(get_db_session),
     admin_user: User = Depends(require_permission("academic_structure.create")),
 ):
+    dept = (await db.execute(select(Department).where(Department.id == payload.department_id))).scalar_one_or_none()
+    if not dept:
+        raise EntityNotFoundError(f"Department {payload.department_id} not found")
+
+    term = (await db.execute(select(AcademicTerm).where(AcademicTerm.id == payload.academic_term_id))).scalar_one_or_none()
+    if not term:
+        raise EntityNotFoundError(f"Academic term {payload.academic_term_id} not found")
+
+    if payload.program_id:
+        prog = (await db.execute(select(Program).where(Program.id == payload.program_id))).scalar_one_or_none()
+        if not prog:
+            raise EntityNotFoundError(f"Program {payload.program_id} not found")
+
+    sec_code = payload.section_code.strip().upper()
+    dup_sec = (
+        await db.execute(
+            select(ClassSection).where(
+                ClassSection.academic_term_id == payload.academic_term_id,
+                ClassSection.section_code == sec_code,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup_sec:
+        raise ConflictError(f"Class section '{sec_code}' already exists in this academic term.")
+
     section = ClassSection(
-        section_code=payload.section_code.strip().upper(),
+        institution_id=dept.institution_id,
+        section_code=sec_code,
         department_id=payload.department_id,
         academic_term_id=payload.academic_term_id,
         cohort_year=payload.cohort_year,
         program_id=payload.program_id,
+        **(({"campus_id": payload.campus_id}) if payload.campus_id else {}),
     )
     db.add(section)
     await db.flush()
@@ -538,9 +585,22 @@ async def update_section(
 
     if payload.section_code is not None:
         new_code = payload.section_code.strip().upper()
+        dup_sec = (
+            await db.execute(
+                select(ClassSection).where(
+                    ClassSection.academic_term_id == sec.academic_term_id,
+                    ClassSection.section_code == new_code,
+                    ClassSection.id != section_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if dup_sec:
+            raise ConflictError(f"Class section '{new_code}' already exists in this academic term.")
         sec.section_code = new_code
     if payload.cohort_year is not None:
         sec.cohort_year = payload.cohort_year
+    if payload.program_id is not None:
+        sec.program_id = payload.program_id
 
     await db.flush()
     await db.refresh(sec)
@@ -651,12 +711,58 @@ async def create_teaching_assignment(
             f"Faculty {payload.faculty_user_id} does not have an active membership in institution {section.institution_id}"
         )
 
+    # Validate subject and academic term existence
+    subj = (await db.execute(select(Subject).where(Subject.id == payload.subject_id))).scalar_one_or_none()
+    if not subj:
+        raise EntityNotFoundError(f"Subject {payload.subject_id} not found")
+
+    term = (await db.execute(select(AcademicTerm).where(AcademicTerm.id == payload.academic_term_id))).scalar_one_or_none()
+    if not term:
+        raise EntityNotFoundError(f"Academic term {payload.academic_term_id} not found")
+
+    group_clean = (payload.teaching_group or "DEFAULT").strip() or "DEFAULT"
+
+    # Guard against unique constraint uq_section_subject_term_group violation
+    existing_stmt = (
+        select(TeachingAssignment)
+        .options(selectinload(TeachingAssignment.faculty_user))
+        .where(
+            TeachingAssignment.class_section_id == payload.class_section_id,
+            TeachingAssignment.subject_id == payload.subject_id,
+            TeachingAssignment.academic_term_id == payload.academic_term_id,
+            TeachingAssignment.teaching_group == group_clean,
+        )
+    )
+    existing_assignment = (await db.execute(existing_stmt)).scalar_one_or_none()
+    if existing_assignment:
+        if existing_assignment.is_active:
+            assigned_to = (
+                existing_assignment.faculty_user.full_name
+                if existing_assignment.faculty_user
+                else str(existing_assignment.faculty_user_id)
+            )
+            raise ConflictError(
+                f"Section {section.section_code} already has an active assignment for {subj.code} "
+                f"({group_clean}) in {term.code}, assigned to {assigned_to}. "
+                f"Edit or remove the existing assignment instead."
+            )
+        # Reactivate previously deactivated assignment cleanly while preserving historical sessions
+        existing_assignment.faculty_user_id = payload.faculty_user_id
+        existing_assignment.start_date = payload.start_date
+        existing_assignment.end_date = payload.end_date
+        existing_assignment.is_active = True
+        existing_assignment.assignment_status = "ACTIVE"
+        await db.flush()
+        await db.refresh(existing_assignment)
+        return existing_assignment
+
     assignment = TeachingAssignment(
+        institution_id=section.institution_id,
         faculty_user_id=payload.faculty_user_id,
         class_section_id=payload.class_section_id,
         subject_id=payload.subject_id,
         academic_term_id=payload.academic_term_id,
-        teaching_group=payload.teaching_group or "DEFAULT",
+        teaching_group=group_clean,
         start_date=payload.start_date,
         end_date=payload.end_date,
         is_active=payload.is_active,
@@ -1277,6 +1383,14 @@ async def create_admin_user(
                 )
                 db.add(ra)
                 await db.flush()
+                db.add(
+                    RoleAssignmentScope(
+                        role_assignment_id=ra.id,
+                        institution_id=inst.id,
+                        scope_type=RoleScopeType.INSTITUTION,
+                    )
+                )
+                await db.flush()
 
     active_roles = [new_user.role.value]
     return AdminUserListItem(
@@ -1360,6 +1474,29 @@ async def add_user_role(
         )
         db.add(new_ra)
         await db.flush()
+        db.add(
+            RoleAssignmentScope(
+                role_assignment_id=new_ra.id,
+                institution_id=inst_id,
+                scope_type=RoleScopeType.INSTITUTION,
+            )
+        )
+        await db.flush()
+    else:
+        has_scope = (
+            await db.execute(
+                select(RoleAssignmentScope.id).where(RoleAssignmentScope.role_assignment_id == existing_ra.id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if not has_scope:
+            db.add(
+                RoleAssignmentScope(
+                    role_assignment_id=existing_ra.id,
+                    institution_id=inst_id,
+                    scope_type=RoleScopeType.INSTITUTION,
+                )
+            )
+            await db.flush()
 
     # Query all active role assignments
     ra_stmt = (
@@ -1528,6 +1665,14 @@ async def update_user_role(
                     reason=f"Assigned {payload.role.value} role via Admin Console",
                 )
                 db.add(new_ra)
+                await db.flush()
+                db.add(
+                    RoleAssignmentScope(
+                        role_assignment_id=new_ra.id,
+                        institution_id=inst_id,
+                        scope_type=RoleScopeType.INSTITUTION,
+                    )
+                )
                 await db.flush()
                 await db.refresh(membership)
 
@@ -1957,6 +2102,7 @@ async def list_institution_memberships(
                     scope_type=s.scope_type,
                     campus_id=s.campus_id,
                     department_id=s.department_id,
+                    program_id=s.program_id,
                     academic_term_id=s.academic_term_id,
                     class_section_id=s.class_section_id,
                     teaching_assignment_id=s.teaching_assignment_id,
@@ -2033,13 +2179,53 @@ async def create_role_assignment(
     if tpl.code == "INSTITUTION_OWNER":
         raise ConflictError("INSTITUTION_OWNER cannot be assigned via standard role assignment. Use ownership bootstrap/transfer.")
 
+    # Validate scope target resource existence within institution before inserting
+    scope_target_checks = {
+        RoleScopeType.CAMPUS: (Campus, payload.campus_id, "Campus"),
+        RoleScopeType.DEPARTMENT: (Department, payload.department_id, "Department"),
+        RoleScopeType.PROGRAM: (Program, payload.program_id, "Program"),
+        RoleScopeType.ACADEMIC_TERM: (AcademicTerm, payload.academic_term_id, "AcademicTerm"),
+        RoleScopeType.CLASS_SECTION: (ClassSection, payload.class_section_id, "ClassSection"),
+        RoleScopeType.TEACHING_ASSIGNMENT: (TeachingAssignment, payload.teaching_assignment_id, "TeachingAssignment"),
+    }
+    if payload.scope_type in scope_target_checks:
+        model_cls, target_id, label = scope_target_checks[payload.scope_type]
+        if not target_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"A valid target resource ID is required for scope_type '{payload.scope_type.value}'.",
+            )
+        target_obj = (
+            await db.execute(
+                select(model_cls).where(model_cls.id == target_id, model_cls.institution_id == inst_id)
+            )
+        ).scalar_one_or_none()
+        if not target_obj:
+            raise EntityNotFoundError(f"{label} {target_id} not found in this institution")
+    elif payload.scope_type == RoleScopeType.STUDENT:
+        if not payload.student_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="student_user_id is required when scope_type is 'STUDENT'.",
+            )
+        stu_mem = (
+            await db.execute(
+                select(InstitutionMembership).where(
+                    InstitutionMembership.user_id == payload.student_user_id,
+                    InstitutionMembership.institution_id == inst_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not stu_mem:
+            raise EntityNotFoundError(f"Student {payload.student_user_id} not found in this institution")
+
     # 3. Create role assignment
     assignment = RoleAssignment(
         institution_id=inst_id,
         membership_id=membership.id,
         role_template_id=tpl.id,
         status=AssignmentStatus.ACTIVE,
-        valid_from=payload.valid_from or datetime.utcnow(),
+        valid_from=payload.valid_from or datetime.now(timezone.utc),
         valid_until=payload.valid_until,
         granted_by_membership_id=admin_membership.id,
         reason=payload.reason or f"Assigned by {admin_user.full_name}",
@@ -2054,6 +2240,7 @@ async def create_role_assignment(
         scope_type=payload.scope_type,
         campus_id=payload.campus_id if payload.scope_type == RoleScopeType.CAMPUS else None,
         department_id=payload.department_id if payload.scope_type == RoleScopeType.DEPARTMENT else None,
+        program_id=payload.program_id if payload.scope_type == RoleScopeType.PROGRAM else None,
         academic_term_id=payload.academic_term_id if payload.scope_type == RoleScopeType.ACADEMIC_TERM else None,
         class_section_id=payload.class_section_id if payload.scope_type == RoleScopeType.CLASS_SECTION else None,
         teaching_assignment_id=payload.teaching_assignment_id if payload.scope_type == RoleScopeType.TEACHING_ASSIGNMENT else None,
@@ -2097,6 +2284,7 @@ async def create_role_assignment(
                 scope_type=scope.scope_type,
                 campus_id=scope.campus_id,
                 department_id=scope.department_id,
+                program_id=scope.program_id,
                 academic_term_id=scope.academic_term_id,
                 class_section_id=scope.class_section_id,
                 teaching_assignment_id=scope.teaching_assignment_id,
@@ -2434,6 +2622,14 @@ async def list_authorization_audits(
     res = await db.execute(stmt)
     audits = res.scalars().all()
 
+    def _parse_optional_uuid(raw_id: Optional[str]) -> Optional[uuid.UUID]:
+        if not raw_id:
+            return None
+        try:
+            return uuid.UUID(str(raw_id))
+        except (ValueError, TypeError):
+            return None
+
     return [
         AuthorizationAuditResponse(
             id=a.id,
@@ -2441,7 +2637,7 @@ async def list_authorization_audits(
             actor_name=a.actor_user.full_name if a.actor_user else None,
             action=a.action,
             resource_type=a.target_resource_type,
-            resource_id=uuid.UUID(a.target_resource_id) if a.target_resource_id and len(a.target_resource_id) == 36 else None,
+            resource_id=_parse_optional_uuid(a.target_resource_id),
             outcome=a.outcome,
             reason_code=a.action,
             reason=a.reason,

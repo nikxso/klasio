@@ -281,17 +281,20 @@ export const SessionStore = {
         }
         isInitialized = true;
         if (row?.user_json) {
-          if (row.token_expires_at && new Date(row.token_expires_at).getTime() <= Date.now()) {
+          const secureTokens = await SecureTokenStore.getTokens();
+          const isAccessExpired = Boolean(
+            row.token_expires_at && new Date(row.token_expires_at).getTime() <= Date.now()
+          );
+          if (isAccessExpired && !secureTokens.refreshToken) {
             await SecureTokenStore.clearTokens();
             await db.runAsync('DELETE FROM local_auth_session WHERE id = 1;');
             activeSession = null;
             return null;
           }
-          const secureTokens = await SecureTokenStore.getTokens();
           const resolvedToken =
             secureTokens.accessToken ||
             (row.token && row.token !== 'REDACTED_IN_SECURESTORE' ? row.token : null);
-          if (!resolvedToken) {
+          if (!resolvedToken && !secureTokens.refreshToken) {
             activeSession = null;
             return null;
           }
@@ -304,7 +307,7 @@ export const SessionStore = {
             } catch {}
           }
           activeSession = {
-            token: resolvedToken,
+            token: resolvedToken || '',
             refreshToken: secureTokens.refreshToken ?? undefined,
             expiresAt: row.token_expires_at ?? undefined,
             user: parsedUser,
@@ -509,7 +512,6 @@ export const SessionStore = {
       'DEPARTMENT_HEAD_COORDINATOR',
       'PROGRAM_COORDINATOR',
       'TIMETABLE_COORDINATOR',
-      'FACULTY',
     ]);
   },
 

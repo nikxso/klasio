@@ -77,8 +77,12 @@ services:
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://staging.attendly.institution.edu}
       ATTENDANCE_CORRECTION_WINDOW_DAYS: ${ATTENDANCE_CORRECTION_WINDOW_DAYS:-7}
+      UPDATES_DIR: ${UPDATES_DIR:-/app/updates}
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - klasio_uploads:/app/uploads
+      - klasio_updates:/app/updates
     depends_on:
       db:
         condition: service_healthy
@@ -126,3 +130,5 @@ networks:
 
 volumes:
   staging_pg_data:
+  klasio_uploads:
+  klasio_updates:

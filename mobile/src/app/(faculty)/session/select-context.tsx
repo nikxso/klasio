@@ -26,7 +26,7 @@ import {
 
 import { Screen, Card, Chip, Button, SectionTitle, AccessRestrictedView, SkeletonList } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { AttendanceRepository, LocalSessionRow } from '@/storage/attendanceRepository';
 
@@ -111,8 +111,8 @@ export default function SelectAttendanceContextScreen() {
         };
 
         const [periodsRes, assignRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/v1/admin/periods`, { headers }),
-          fetch(`${API_BASE_URL}/api/v1/faculty/assignments`, { headers }),
+          authenticatedFetch('/api/v1/faculty/periods', { headers }),
+          authenticatedFetch('/api/v1/faculty/assignments', { headers }),
         ]);
 
         if (periodsRes.ok && !isCancelled) {

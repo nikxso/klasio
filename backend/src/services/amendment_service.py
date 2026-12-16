@@ -202,7 +202,7 @@ class AmendmentService:
                 old_status=previous_status.value if hasattr(previous_status, "value") else str(previous_status),
                 new_status=new_status.value if hasattr(new_status, "value") else str(new_status),
                 reason=cleaned_reason,
-                conducting_faculty_user_id=session.created_by_faculty_user_id,
+                conducting_faculty_user_id=session.conducting_faculty_user_id,
                 teaching_assignment_id=session.teaching_assignment_id,
             )
         except Exception as e:

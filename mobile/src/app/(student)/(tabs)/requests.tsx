@@ -34,7 +34,7 @@ import {
   RequestState,
 } from '@/storage/requestRepository';
 import { StudentRepository } from '@/storage/studentRepository';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 
 export default function StudentRequestsScreen() {
@@ -81,7 +81,7 @@ export default function StudentRequestsScreen() {
       // 1. Sync live requests from backend
       if (token) {
         try {
-          const res = await fetch(`${API_BASE_URL}/api/v1/student/requests`, { headers });
+          const res = await authenticatedFetch('/api/v1/student/requests', { headers: { Accept: 'application/json' } });
           if (res.ok) {
             const live = await res.json();
             if (Array.isArray(live)) {
@@ -115,7 +115,7 @@ export default function StudentRequestsScreen() {
       let mappedSubs: { id: string; name: string }[] = [];
       if (token) {
         try {
-          const attRes = await fetch(`${API_BASE_URL}/api/v1/student/attendance`, { headers });
+          const attRes = await authenticatedFetch('/api/v1/student/attendance', { headers: { Accept: 'application/json' } });
           if (attRes.ok) {
             const attData = await attRes.json();
             if (Array.isArray(attData.subjects)) {

@@ -41,7 +41,7 @@ import {
   SkeletonChips,
 } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { extractErrorMessage } from '@/utils/apiError';
 
@@ -232,25 +232,24 @@ export default function AdminAcademicsScreen() {
   const [assignTermId, setAssignTermId] = useState('');
 
   const loadAcademicsData = useCallback(async (isRefresh = false) => {
+    if (!SessionStore.canManageAcademics()) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+
     if (isRefresh) {
       setRefreshing(true);
     } else {
       setLoading(true);
     }
 
-    let token = SessionStore.getToken();
-    if (!token) {
-      const stored = await SessionStore.initFromStorage();
-      token = stored?.token || undefined;
-    }
-
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
 
     const safeFetchJson = async (url: string) => {
-      const res = await fetch(url, { headers });
+      const res = await authenticatedFetch(url, { headers });
       if (!res.ok) return null;
       return res.json();
     };
@@ -382,12 +381,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/campuses`, {
+      const res = await authenticatedFetch('/api/v1/admin/campuses', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ code: campusCode.trim().toUpperCase(), name: campusName.trim() }),
       });
@@ -416,12 +413,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/departments`, {
+      const res = await authenticatedFetch('/api/v1/admin/departments', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ code: deptCode.trim().toUpperCase(), name: deptName.trim() }),
       });
@@ -450,12 +445,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/subjects`, {
+      const res = await authenticatedFetch('/api/v1/admin/subjects', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           code: subCode.trim().toUpperCase(),
@@ -490,12 +483,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections`, {
+      const res = await authenticatedFetch('/api/v1/admin/sections', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           section_code: secCode.trim().toUpperCase(),
@@ -529,12 +520,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/assignments`, {
+      const res = await authenticatedFetch('/api/v1/admin/assignments', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           faculty_user_id: assignFacultyId,
@@ -569,12 +558,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/departments/${editingDept.id}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/departments/${editingDept.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ code: editDeptCode.trim().toUpperCase(), name: editDeptName.trim() }),
       });
@@ -605,12 +592,8 @@ export default function AdminAcademicsScreen() {
           onPress: async () => {
             setSubmitting(true);
             try {
-              const token = SessionStore.getToken();
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/departments/${dept.id}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/departments/${dept.id}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 setEditingDept(null);
@@ -639,12 +622,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/subjects/${editingSubject.id}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/subjects/${editingSubject.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           code: editSubCode.trim().toUpperCase(),
@@ -679,12 +660,8 @@ export default function AdminAcademicsScreen() {
           onPress: async () => {
             setSubmitting(true);
             try {
-              const token = SessionStore.getToken();
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/subjects/${subj.id}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/subjects/${subj.id}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 setEditingSubject(null);
@@ -713,12 +690,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections/${editingSection.id}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/sections/${editingSection.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           section_code: editSecCode.trim().toUpperCase(),
@@ -752,12 +727,8 @@ export default function AdminAcademicsScreen() {
           onPress: async () => {
             setSubmitting(true);
             try {
-              const token = SessionStore.getToken();
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections/${sec.id}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/sections/${sec.id}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 setEditingSection(null);
@@ -786,12 +757,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/campuses/${editingCampus.id}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/campuses/${editingCampus.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           name: editCampusName.trim(),
@@ -825,12 +794,8 @@ export default function AdminAcademicsScreen() {
           onPress: async () => {
             setSubmitting(true);
             try {
-              const token = SessionStore.getToken();
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/campuses/${c.id}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/campuses/${c.id}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 setEditingCampus(null);
@@ -859,12 +824,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/programs`, {
+      const res = await authenticatedFetch('/api/v1/admin/programs', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           code: progCode.trim().toUpperCase(),
@@ -897,12 +860,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/programs/${editingProgram.id}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/programs/${editingProgram.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           code: editProgCode.trim().toUpperCase(),
@@ -935,12 +896,8 @@ export default function AdminAcademicsScreen() {
           onPress: async () => {
             setSubmitting(true);
             try {
-              const token = SessionStore.getToken();
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/programs/${prog.id}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/programs/${prog.id}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 setEditingProgram(null);
@@ -969,12 +926,10 @@ export default function AdminAcademicsScreen() {
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/timetable`, {
+      const res = await authenticatedFetch('/api/v1/admin/timetable', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           academic_term_id: ttTermId,
@@ -1012,12 +967,8 @@ export default function AdminAcademicsScreen() {
           onPress: async () => {
             setSubmitting(true);
             try {
-              const token = SessionStore.getToken();
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/timetable/${item.id}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/timetable/${item.id}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 await loadAcademicsData();
@@ -1042,11 +993,9 @@ export default function AdminAcademicsScreen() {
     setLoadingRoster(true);
     setRosterSearch('');
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections/${sec.id}/roster`, {
+      const res = await authenticatedFetch(`/api/v1/admin/sections/${sec.id}/roster`, {
         headers: {
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
       if (res.ok) {
@@ -1065,12 +1014,10 @@ export default function AdminAcademicsScreen() {
 
   const handleUpdateStudentStatus = async (enrollmentId: string, newStatus: string) => {
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/enrollments/${enrollmentId}/status`, {
+      const res = await authenticatedFetch(`/api/v1/admin/enrollments/${enrollmentId}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ status: newStatus }),
       });
@@ -1094,12 +1041,10 @@ export default function AdminAcademicsScreen() {
     setEnrollingStudent(true);
     setEnrollStudentError(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections/${selectedRosterSection.id}/enroll`, {
+      const res = await authenticatedFetch(`/api/v1/admin/sections/${selectedRosterSection.id}/enroll`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           institutional_id: studentRoll.trim(),

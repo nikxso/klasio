@@ -35,7 +35,7 @@ import {
   SkeletonList,
 } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { extractErrorMessage } from '@/utils/apiError';
 
@@ -99,9 +99,8 @@ export default function FacultyRequestsScreen() {
 
     try {
       setErrorMsg(null);
-      const res = await fetch(`${API_BASE_URL}/api/v1/attendance/requests`, {
+      const res = await authenticatedFetch('/api/v1/attendance/requests', {
         headers: {
-          Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
       });
@@ -161,10 +160,9 @@ export default function FacultyRequestsScreen() {
 
     setSubmitting(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/attendance/requests/${selectedRequest.id}`, {
+      const res = await authenticatedFetch(`/api/v1/attendance/requests/${selectedRequest.id}`, {
         method: 'PATCH',
         headers: {
-          Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },

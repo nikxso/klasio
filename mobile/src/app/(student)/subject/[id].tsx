@@ -24,7 +24,7 @@ import {
 
 import { Screen, Card, Ring, Bar, Chip, IconBubble, SectionTitle, Button, SkeletonCard, SkeletonList } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import {
   StudentRepository,
@@ -81,12 +81,11 @@ export default function SubjectAttendanceHistoryScreen() {
         const stored = await SessionStore.initFromStorage();
         token = stored?.token || undefined;
       }
-      const endpoint = `${API_BASE_URL}/api/v1/student/subjects/${teachingAssignmentId}/history`;
-      const response = await fetch(endpoint, {
+      const endpoint = `/api/v1/student/subjects/${teachingAssignmentId}/history`;
+      const response = await authenticatedFetch(endpoint, {
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
 

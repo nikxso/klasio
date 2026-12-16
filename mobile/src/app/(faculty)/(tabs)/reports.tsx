@@ -35,7 +35,7 @@ import Svg, {
 
 import { Screen, Card, Chip, SectionTitle, Avatar, Button, AccessRestrictedView, SkeletonMetricGrid, SkeletonList } from '@/components/ui/kit';
 import { Colors, Radii, Shadows } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { saveReportFile } from '@/services/nativePerception';
 import {
@@ -118,8 +118,8 @@ export default function FacultyReportsScreen() {
       if (!token) return;
 
       // 1. Fetch academic terms & years
-      const termsRes = await fetch(`${API_BASE_URL}/api/v1/faculty/academic-terms`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      const termsRes = await authenticatedFetch('/api/v1/faculty/academic-terms', {
+        headers: { Accept: 'application/json' },
       });
       if (termsRes.ok) {
         const termsData = await termsRes.json();
@@ -129,8 +129,8 @@ export default function FacultyReportsScreen() {
       }
 
       // 2. Fetch assignments
-      const assignRes = await fetch(`${API_BASE_URL}/api/v1/faculty/assignments`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      const assignRes = await authenticatedFetch('/api/v1/faculty/assignments', {
+        headers: { Accept: 'application/json' },
       });
       if (assignRes.ok) {
         const assignData = await assignRes.json();
@@ -168,17 +168,17 @@ export default function FacultyReportsScreen() {
       if (dateRange === '30D') {
         const d = new Date();
         d.setDate(d.getDate() - 30);
-        dateQuery = `&start_date=${d.toISOString().split('T')[0]}`;
+        dateQuery = `?start_date=${d.toISOString().split('T')[0]}`;
       } else if (dateRange === '7D') {
         const d = new Date();
         d.setDate(d.getDate() - 7);
-        dateQuery = `&start_date=${d.toISOString().split('T')[0]}`;
+        dateQuery = `?start_date=${d.toISOString().split('T')[0]}`;
       }
 
-      const res = await fetch(
-        `${API_BASE_URL}/api/v1/analytics/assignments/${assignmentId}?threshold=75${dateQuery}`,
+      const res = await authenticatedFetch(
+        `/api/v1/analytics/assignments/${assignmentId}${dateQuery}`,
         {
-          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          headers: { Accept: 'application/json' },
         }
       );
       if (res.ok) {
@@ -324,11 +324,10 @@ export default function FacultyReportsScreen() {
         dateQuery = `&start_date=${d.toISOString().split('T')[0]}`;
       }
 
-      const endpoint = `${API_BASE_URL}/api/v1/analytics/assignments/${currentAssignment.id}/export?report_type=${reportType}${shortageOnly ? '&shortage_only=true' : ''}${dateQuery}`;
-      const res = await fetch(endpoint, {
+      const endpoint = `/api/v1/analytics/assignments/${currentAssignment.id}/export?report_type=${reportType}${shortageOnly ? '&shortage_only=true' : ''}${dateQuery}`;
+      const res = await authenticatedFetch(endpoint, {
         headers: {
           Accept: 'text/csv',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
 

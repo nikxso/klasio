@@ -26,7 +26,7 @@ import { Colors, Radii } from '@/theme/tokens';
 import { KlasioLogo } from '@/components/ui/KlasioLogo';
 import { Brand } from '@/constants/brand';
 import { SessionStore, AuthUser } from '@/storage/sessionStore';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { AppUpdateCard } from '@/components/ui/AppUpdateCard';
 
 export default function AdminSettingsScreen() {
@@ -52,8 +52,8 @@ export default function AdminSettingsScreen() {
       const token = SessionStore.getToken();
       if (token) {
         try {
-          const res = await fetch(`${API_BASE_URL}/api/v1/admin/users?role=faculty`, {
-            headers: { Authorization: `Bearer ${token}` },
+          const res = await authenticatedFetch('/api/v1/admin/users?role=faculty', {
+            headers: { Accept: 'application/json' },
           });
           if (res.ok) {
             const facList = await res.json();

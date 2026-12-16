@@ -1,18 +1,29 @@
-from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timezone
+from typing import Any, Dict, List, Optional, Union
 import uuid
 from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.exceptions import OutOfScopeError, EntityNotFoundError
-from src.core.permissions import require_faculty, require_faculty_or_admin
+from src.core.exceptions import ConflictError, OutOfScopeError, EntityNotFoundError, UnauthorizedRoleError
+from src.core.permissions import require_faculty, require_faculty_or_admin, resolve_tenant_and_membership
 from src.database import get_db_session
+from src.models.access_control import (
+    AuthorizationAudit,
+    AuditOutcome,
+    Delegation,
+    DelegationLifecycleStatus,
+    InstitutionMembership,
+    RoleAssignment,
+)
 from src.models.assignment import SubstituteDelegation, TeachingAssignment
 from src.models.attendance import AttendanceSession, AttendanceSessionStatus
-from src.models.user import User, UserRole
+from src.models.user import AccountStatus, User, UserRole
+from src.schemas.academic import AcademicPeriodResponse
+from src.schemas.access_control import DelegationResponse
 from src.schemas.assignment import (
     ClassRosterResponse,
     CreateDelegationRequest,
@@ -144,23 +155,194 @@ async def create_substitute_delegation(
     )
 
 
+class FacultyDelegationApproveRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+class FacultyDelegationRevokeFlexibleRequest(BaseModel):
+    revocation_reason: Optional[str] = None
+    reason: Optional[str] = None
+
+
+@router.post(
+    "/delegations/{delegation_id}/approve",
+    response_model=DelegationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Approve a pending authority delegation within authorized scope",
+)
+async def approve_faculty_delegation(
+    delegation_id: uuid.UUID,
+    request: Request,
+    payload: FacultyDelegationApproveRequest = FacultyDelegationApproveRequest(),
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    from src.services.authorization_evaluator import AuthorizationEvaluator
+
+    inst_id, membership = await resolve_tenant_and_membership(request, current_user, db)
+    if current_user.role != UserRole.ADMIN:
+        evaluator = AuthorizationEvaluator(db)
+        decision = await evaluator.evaluate(
+            actor_user_id=current_user.id,
+            permission_code="delegation.approve",
+            institution_id=inst_id,
+            resource_type="DELEGATION",
+            resource_id=delegation_id,
+        )
+        if not decision.allowed:
+            raise UnauthorizedRoleError(f"Action requires permission 'delegation.approve': {decision.reason}")
+
+    stmt = (
+        select(Delegation)
+        .options(
+            selectinload(Delegation.grantor_assignment).selectinload(RoleAssignment.membership).selectinload(InstitutionMembership.user),
+            selectinload(Delegation.grantee_membership).selectinload(InstitutionMembership.user),
+        )
+        .where(Delegation.id == delegation_id, Delegation.institution_id == inst_id)
+    )
+    d = (await db.execute(stmt)).scalar_one_or_none()
+    if not d:
+        raise EntityNotFoundError(f"Delegation {delegation_id} not found")
+
+    d.status = DelegationLifecycleStatus.ACTIVE
+    d.approved_at = datetime.now(timezone.utc)
+    d.approved_by_membership_id = membership.id
+    await db.flush()
+
+    db.add(
+        AuthorizationAudit(
+            actor_user_id=current_user.id,
+            actor_membership_id=membership.id,
+            institution_id=inst_id,
+            action="delegation.approve",
+            permission_code="delegation.approve",
+            target_resource_type="DELEGATION",
+            target_resource_id=str(d.id),
+            outcome=AuditOutcome.ALLOWED,
+            reason=f"Approved delegation {d.id}: {payload.reason or 'Policy approval'}",
+        )
+    )
+    await db.flush()
+
+    grantor_name = (
+        d.grantor_assignment.membership.user.full_name
+        if d.grantor_assignment and d.grantor_assignment.membership and d.grantor_assignment.membership.user
+        else "Unknown"
+    )
+    grantee_name = d.grantee_membership.user.full_name if d.grantee_membership and d.grantee_membership.user else "Unknown"
+    return DelegationResponse(
+        id=d.id,
+        institution_id=d.institution_id,
+        grantor_role_assignment_id=d.grantor_role_assignment_id,
+        grantor_user_name=grantor_name,
+        grantee_membership_id=d.grantee_membership_id,
+        grantee_user_name=grantee_name,
+        status=d.status,
+        valid_from=d.valid_from,
+        valid_until=d.valid_until,
+        reason=d.reason,
+        approved_at=d.approved_at,
+        revoked_at=d.revoked_at,
+        revocation_reason=d.revocation_reason,
+        created_at=d.created_at,
+    )
+
+
 @router.post(
     "/delegations/{delegation_id}/revoke",
-    response_model=SubstituteDelegationResponse,
+    response_model=Union[SubstituteDelegationResponse, DelegationResponse],
     status_code=status.HTTP_200_OK,
 )
 async def revoke_substitute_delegation(
     delegation_id: uuid.UUID,
-    payload: RevokeDelegationRequest,
-    current_faculty: User = Depends(require_faculty),
+    request: Request,
+    payload: FacultyDelegationRevokeFlexibleRequest,
+    current_faculty: User = Depends(require_faculty_or_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """Early revocation of an active substitute delegation."""
-    scoping_service = ScopingService(db)
-    return await scoping_service.revoke_delegation(
-        delegation_id=delegation_id,
-        revoking_user=current_faculty,
-        payload=payload,
+    """Early revocation of an active substitute delegation or authorized IAC delegation."""
+    reason_text = (payload.revocation_reason or payload.reason or "").strip()
+    if len(reason_text) < 3:
+        reason_text = "Revoked by faculty authority"
+
+    sub_stmt = select(SubstituteDelegation).where(SubstituteDelegation.id == delegation_id)
+    sub_del = (await db.execute(sub_stmt)).scalar_one_or_none()
+    if sub_del:
+        scoping_service = ScopingService(db)
+        return await scoping_service.revoke_delegation(
+            delegation_id=delegation_id,
+            revoking_user=current_faculty,
+            payload=RevokeDelegationRequest(revocation_reason=reason_text),
+        )
+
+    inst_id, membership = await resolve_tenant_and_membership(request, current_faculty, db)
+    iac_stmt = (
+        select(Delegation)
+        .options(
+            selectinload(Delegation.grantor_assignment).selectinload(RoleAssignment.membership).selectinload(InstitutionMembership.user),
+            selectinload(Delegation.grantee_membership).selectinload(InstitutionMembership.user),
+        )
+        .where(Delegation.id == delegation_id, Delegation.institution_id == inst_id)
+    )
+    d = (await db.execute(iac_stmt)).scalar_one_or_none()
+    if not d:
+        raise EntityNotFoundError(f"Substitute delegation {delegation_id} not found")
+
+    if current_faculty.role != UserRole.ADMIN:
+        from src.services.authorization_evaluator import AuthorizationEvaluator
+        evaluator = AuthorizationEvaluator(db)
+        decision = await evaluator.evaluate(
+            actor_user_id=current_faculty.id,
+            permission_code="delegation.revoke",
+            institution_id=inst_id,
+            resource_type="DELEGATION",
+            resource_id=delegation_id,
+        )
+        if not decision.allowed:
+            raise UnauthorizedRoleError(f"Action requires permission 'delegation.revoke': {decision.reason}")
+
+    d.status = DelegationLifecycleStatus.REVOKED
+    d.revoked_at = datetime.now(timezone.utc)
+    d.revoked_by_membership_id = membership.id
+    d.revocation_reason = reason_text
+    await db.flush()
+
+    db.add(
+        AuthorizationAudit(
+            actor_user_id=current_faculty.id,
+            actor_membership_id=membership.id,
+            institution_id=inst_id,
+            action="delegation.revoke",
+            permission_code="delegation.revoke",
+            target_resource_type="DELEGATION",
+            target_resource_id=str(d.id),
+            outcome=AuditOutcome.ALLOWED,
+            reason=f"Revoked delegation {d.id}: {d.revocation_reason}",
+        )
+    )
+    await db.flush()
+
+    grantor_name = (
+        d.grantor_assignment.membership.user.full_name
+        if d.grantor_assignment and d.grantor_assignment.membership and d.grantor_assignment.membership.user
+        else "Unknown"
+    )
+    grantee_name = d.grantee_membership.user.full_name if d.grantee_membership and d.grantee_membership.user else "Unknown"
+    return DelegationResponse(
+        id=d.id,
+        institution_id=d.institution_id,
+        grantor_role_assignment_id=d.grantor_role_assignment_id,
+        grantor_user_name=grantor_name,
+        grantee_membership_id=d.grantee_membership_id,
+        grantee_user_name=grantee_name,
+        status=d.status,
+        valid_from=d.valid_from,
+        valid_until=d.valid_until,
+        reason=d.reason,
+        approved_at=d.approved_at,
+        revoked_at=d.revoked_at,
+        revocation_reason=d.revocation_reason,
+        created_at=d.created_at,
     )
 
 
@@ -246,6 +428,61 @@ class StudentProfileDetailResponse(BaseModel):
 class StudentProfileUpdateRequest(BaseModel):
     full_name: Optional[str] = Field(None, min_length=1, max_length=255)
     email: Optional[str] = Field(None, min_length=3, max_length=255)
+    institutional_id: Optional[str] = Field(None, min_length=1, max_length=64)
+
+
+class FacultyColleagueItem(BaseModel):
+    id: uuid.UUID
+    name: str
+    email: str
+    identifier: str
+
+
+@router.get("/periods", response_model=List[AcademicPeriodResponse], summary="Retrieve active academic periods for session setup")
+async def get_faculty_periods(
+    request: Request,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    from src.services.timetable_service import TimetableService
+    inst_id, _ = await resolve_tenant_and_membership(request, current_user, db)
+    service = TimetableService(db)
+    periods = await service.list_periods(institution_id=inst_id)
+    return [AcademicPeriodResponse.model_validate(p) for p in periods]
+
+
+@router.get("/colleagues", response_model=List[FacultyColleagueItem], summary="List active faculty colleagues for substitute delegation")
+async def get_faculty_colleagues(
+    request: Request,
+    current_user: User = Depends(require_faculty_or_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    from src.models.access_control import MembershipStatus
+    inst_id, _ = await resolve_tenant_and_membership(request, current_user, db)
+    stmt = (
+        select(User)
+        .join(InstitutionMembership, InstitutionMembership.user_id == User.id)
+        .where(
+            and_(
+                InstitutionMembership.institution_id == inst_id,
+                InstitutionMembership.status == MembershipStatus.ACTIVE,
+                User.account_status == AccountStatus.ACTIVE,
+                User.role != UserRole.STUDENT,
+                User.id != current_user.id,
+            )
+        )
+        .order_by(User.full_name.asc())
+    )
+    users = (await db.execute(stmt)).scalars().all()
+    return [
+        FacultyColleagueItem(
+            id=u.id,
+            name=u.full_name,
+            email=u.email,
+            identifier=u.institutional_id,
+        )
+        for u in users
+    ]
 
 
 @router.get("/academic-terms", response_model=AcademicTermsListResponse, summary="Retrieve available academic terms and years")
@@ -391,7 +628,23 @@ async def update_student_detail(
     if payload.full_name is not None and payload.full_name.strip():
         student.full_name = payload.full_name.strip()
     if payload.email is not None and payload.email.strip():
-        student.email = payload.email.strip()
+        clean_email = payload.email.strip().lower()
+        dup_email = (
+            await db.execute(select(User).where(User.email == clean_email, User.id != student.id))
+        ).scalar_one_or_none()
+        if dup_email:
+            raise ConflictError(f"Email '{clean_email}' is already assigned to another user")
+        student.email = clean_email
+    if payload.institutional_id is not None and payload.institutional_id.strip():
+        clean_inst_id = payload.institutional_id.strip()
+        dup_id = (
+            await db.execute(
+                select(User).where(User.institutional_id == clean_inst_id, User.id != student.id)
+            )
+        ).scalar_one_or_none()
+        if dup_id:
+            raise ConflictError(f"Institutional ID '{clean_inst_id}' is already assigned to another user")
+        student.institutional_id = clean_inst_id
 
     await db.flush()
     await db.refresh(student)
@@ -401,6 +654,7 @@ async def update_student_detail(
         "student_user_id": str(student.id),
         "full_name": student.full_name,
         "email": student.email,
+        "institutional_id": student.institutional_id,
     }
 
 
@@ -446,11 +700,13 @@ async def get_assignment_held_sessions(
 
     stmt = (
         select(AttendanceSession)
-        .options(selectinload(AttendanceSession.conducting_faculty_user))
+        .options(selectinload(AttendanceSession.conducting_faculty))
         .where(
             and_(
                 AttendanceSession.teaching_assignment_id == teaching_assignment_id,
-                AttendanceSession.session_status == AttendanceSessionStatus.FINALIZED,
+                AttendanceSession.session_status.in_(
+                    [AttendanceSessionStatus.FINALIZED, AttendanceSessionStatus.SYNCED]
+                ),
             )
         )
     )
@@ -482,7 +738,7 @@ async def get_assignment_held_sessions(
             excused_count=s.excused_count,
             finalized_at=s.finalized_at,
             conducting_faculty_user_id=s.conducting_faculty_user_id,
-            conducting_faculty_name=s.conducting_faculty_user.full_name if s.conducting_faculty_user else None,
+            conducting_faculty_name=s.conducting_faculty.full_name if s.conducting_faculty else None,
         )
         for s in sessions
     ]

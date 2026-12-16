@@ -2,7 +2,7 @@ import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { Alert, Platform, findNodeHandle } from 'react-native';
 import { Camera } from 'react-native-vision-camera';
 
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { RosterRepository } from '@/storage/rosterRepository';
 import {
@@ -239,12 +239,11 @@ export function useFaceEnrollment(options: UseFaceEnrollmentOptions) {
         quality_score: measuredQuality,
       };
 
-      const res = await fetch(`${API_BASE_URL}/api/v1/biometrics/enrollment`, {
+      const res = await authenticatedFetch('/api/v1/biometrics/enrollment', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(payload),
       });

@@ -64,19 +64,36 @@ async function refreshAccessToken(): Promise<string | null> {
           ? new Date(Date.now() + data.expires_in * 1000).toISOString()
           : undefined;
       const currentUser = SessionStore.getUser();
+      const roleAssignments = Array.isArray(data.user.role_assignments)
+        ? data.user.role_assignments.map((ra: any) => ({
+            roleTemplateCode: ra.role_template_code ?? ra.roleTemplateCode,
+            roleTemplateName: ra.role_template_name ?? ra.roleTemplateName,
+            scopeType: ra.scope_type ?? ra.scopeType,
+            departmentCode: ra.department_code ?? ra.departmentCode,
+            validFrom: ra.valid_from ? String(ra.valid_from) : ra.validFrom,
+            validUntil: ra.valid_until ? String(ra.valid_until) : ra.validUntil,
+          }))
+        : currentUser?.roleAssignments;
+
       await SessionStore.setSession({
         token: data.access_token,
         refreshToken: data.refresh_token ?? refreshToken,
         expiresAt,
-        user: currentUser
-          ? {
-              ...currentUser,
-              permissions: Array.isArray(data.user.permissions) ? data.user.permissions : currentUser.permissions,
-              institutionId: data.user.institution_id ?? currentUser.institutionId,
-              membershipId: data.user.membership_id ?? currentUser.membershipId,
-              authorizationSnapshot: data.user.authorization_snapshot ?? currentUser.authorizationSnapshot,
-            }
-          : data.user,
+        user: {
+          ...(currentUser || {}),
+          id: data.user.id ?? currentUser?.id,
+          institutionalId: data.user.institutional_id ?? currentUser?.institutionalId,
+          email: data.user.email ?? currentUser?.email,
+          fullName: data.user.full_name ?? currentUser?.fullName,
+          role: data.user.role ?? currentUser?.role,
+          faceRegistrationState: data.user.face_registration_state ?? currentUser?.faceRegistrationState,
+          permissions: Array.isArray(data.user.permissions) ? data.user.permissions : currentUser?.permissions,
+          institutionId: data.user.institution_id ?? currentUser?.institutionId,
+          membershipId: data.user.membership_id ?? currentUser?.membershipId,
+          authorizationVersion: data.user.authorization_version ?? currentUser?.authorizationVersion,
+          authorizationSnapshot: data.user.authorization_snapshot ?? currentUser?.authorizationSnapshot,
+          roleAssignments,
+        },
       });
       return data.access_token as string;
     } catch {
@@ -91,7 +108,7 @@ async function refreshAccessToken(): Promise<string | null> {
 
 /**
  * Centralized authenticated fetch helper that attaches Bearer JWT & X-Institution-ID,
- * handles 401 token refresh once, and clears session if refresh fails.
+ * proactively refreshes expired tokens, handles 401 token refresh once, and clears session if refresh fails.
  */
 export async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const url = path.startsWith('http://') || path.startsWith('https://') ? path : getApiUrl(path);
@@ -99,6 +116,8 @@ export async function authenticatedFetch(path: string, init: RequestInit = {}): 
     const headers = new Headers(init.headers || {});
     if (token) {
       headers.set('Authorization', `Bearer ${token}`);
+    } else {
+      headers.delete('Authorization');
     }
     const instId = SessionStore.getUser()?.institutionId;
     if (instId && !headers.has('X-Institution-ID')) {
@@ -107,10 +126,26 @@ export async function authenticatedFetch(path: string, init: RequestInit = {}): 
     return headers;
   };
 
-  let token = SessionStore.getToken();
+  if (!SessionStore.getToken()) {
+    await SessionStore.initFromStorage();
+  }
+
+  let session = SessionStore.getSession();
+  let token = session?.token;
+  if (
+    session?.expiresAt &&
+    new Date(session.expiresAt).getTime() <= Date.now() &&
+    SessionStore.getRefreshToken()
+  ) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) {
+      token = refreshed;
+    }
+  }
+
   let response = await fetch(url, { ...init, headers: buildHeaders(token) });
 
-  if (response.status === 401 && token) {
+  if (response.status === 401 && (token || SessionStore.getRefreshToken())) {
     const newToken = await refreshAccessToken();
     if (newToken) {
       response = await fetch(url, { ...init, headers: buildHeaders(newToken) });
