@@ -71,6 +71,9 @@ jobs:
     name: Deploy to Azure VM via SSH
     runs-on: ubuntu-latest
     needs: build-and-push-container
+    permissions:
+      contents: read
+      packages: read
 
     steps:
       - name: Check Azure deployment configuration
@@ -93,11 +96,15 @@ jobs:
       - name: Execute Remote Deployment via SSH
         if: steps.azure-config.outputs.configured == 'true'
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           host: ${{ vars.AZURE_VM_HOST || secrets.AZURE_VM_HOST }}
           username: ${{ vars.AZURE_VM_USERNAME || secrets.AZURE_VM_USERNAME || 'deploy' }}
           key: ${{ secrets.AZURE_SSH_PRIVATE_KEY }}
           port: ${{ vars.AZURE_SSH_PORT || 22 }}
+          envs: GHCR_USERNAME,GHCR_TOKEN
           script_stop: true
           script: |
             set -e
@@ -127,6 +134,9 @@ jobs:
             export KLASIO_IMAGE_TAG="$TARGET_SHA"
 
             echo "==> Pulling latest image from GHCR..."
+            export DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
             docker compose -p klasio -f docker-compose.production.yml --env-file .env pull
 
             echo "==> Launching only Klasio production services..."
