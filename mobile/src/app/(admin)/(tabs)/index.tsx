@@ -24,7 +24,7 @@ import {
 
 import { Screen, Card, Chip, IconBubble, SectionTitle, Avatar, AccessRestrictedView, SkeletonMetricGrid, SkeletonList } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { KlasioLogo } from '@/components/ui/KlasioLogo';
 import { SessionStore } from '@/storage/sessionStore';
 import { NotificationRepository } from '@/storage/notificationRepository';
@@ -54,9 +54,9 @@ export default function AdminHomeScreen() {
     try {
       setLoading(true);
       const [overviewRes, studentsRes, facultyRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/v1/analytics/overview`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/users?role=student`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/users?role=faculty`, { headers }),
+        authenticatedFetch('/api/v1/analytics/overview', { headers }),
+        authenticatedFetch('/api/v1/admin/users?role=student', { headers }),
+        authenticatedFetch('/api/v1/admin/users?role=faculty', { headers }),
       ]);
 
       let studentCount = 0;

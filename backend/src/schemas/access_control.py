@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.models.access_control import (
     CampusStatus,
@@ -71,6 +71,7 @@ class RoleAssignmentScopeCreate(BaseModel):
     scope_type: RoleScopeType
     campus_id: Optional[uuid.UUID] = None
     department_id: Optional[uuid.UUID] = None
+    program_id: Optional[uuid.UUID] = None
     academic_term_id: Optional[uuid.UUID] = None
     class_section_id: Optional[uuid.UUID] = None
     teaching_assignment_id: Optional[uuid.UUID] = None
@@ -84,6 +85,7 @@ class RoleAssignmentScopeResponse(BaseModel):
     scope_type: RoleScopeType
     campus_id: Optional[uuid.UUID] = None
     department_id: Optional[uuid.UUID] = None
+    program_id: Optional[uuid.UUID] = None
     academic_term_id: Optional[uuid.UUID] = None
     class_section_id: Optional[uuid.UUID] = None
     teaching_assignment_id: Optional[uuid.UUID] = None
@@ -100,6 +102,7 @@ class RoleAssignmentCreate(BaseModel):
     scope_type: RoleScopeType = RoleScopeType.INSTITUTION
     campus_id: Optional[uuid.UUID] = None
     department_id: Optional[uuid.UUID] = None
+    program_id: Optional[uuid.UUID] = None
     academic_term_id: Optional[uuid.UUID] = None
     class_section_id: Optional[uuid.UUID] = None
     teaching_assignment_id: Optional[uuid.UUID] = None
@@ -107,6 +110,23 @@ class RoleAssignmentCreate(BaseModel):
     valid_from: Optional[datetime] = None
     valid_until: Optional[datetime] = None
     reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_scope_resource_id(self) -> "RoleAssignmentCreate":
+        required_field_map = {
+            RoleScopeType.CAMPUS: ("campus_id", self.campus_id),
+            RoleScopeType.DEPARTMENT: ("department_id", self.department_id),
+            RoleScopeType.PROGRAM: ("program_id", self.program_id),
+            RoleScopeType.ACADEMIC_TERM: ("academic_term_id", self.academic_term_id),
+            RoleScopeType.CLASS_SECTION: ("class_section_id", self.class_section_id),
+            RoleScopeType.TEACHING_ASSIGNMENT: ("teaching_assignment_id", self.teaching_assignment_id),
+            RoleScopeType.STUDENT: ("student_user_id", self.student_user_id),
+        }
+        if self.scope_type in required_field_map:
+            field_name, field_val = required_field_map[self.scope_type]
+            if field_val is None:
+                raise ValueError(f"'{field_name}' is required when scope_type is '{self.scope_type.value}'")
+        return self
 
 
 class RoleAssignmentStatusUpdate(BaseModel):

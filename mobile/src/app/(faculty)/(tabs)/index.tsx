@@ -31,7 +31,7 @@ import { Colors, Radii } from '@/theme/tokens';
 import { KlasioLogo } from '@/components/ui/KlasioLogo';
 import { SessionStore, AuthUser } from '@/storage/sessionStore';
 import { NotificationRepository } from '@/storage/notificationRepository';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 
 export default function FacultyHomeScreen() {
   const router = useRouter();
@@ -57,11 +57,11 @@ export default function FacultyHomeScreen() {
       try {
         setLoading(true);
         const [timetableRes, assignmentsRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/v1/faculty/timetable/today`, {
-            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          authenticatedFetch('/api/v1/faculty/timetable/today', {
+            headers: { Accept: 'application/json' },
           }),
-          fetch(`${API_BASE_URL}/api/v1/faculty/assignments`, {
-            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          authenticatedFetch('/api/v1/faculty/assignments', {
+            headers: { Accept: 'application/json' },
           }),
         ]);
 

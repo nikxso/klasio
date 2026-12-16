@@ -37,7 +37,7 @@ import {
   SkeletonList,
 } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import {
   StudentRepository,
@@ -97,10 +97,9 @@ export default function StudentAttendanceScreen() {
       }
 
       // 1. Fetch Subject Summary
-      const res = await fetch(`${API_BASE_URL}/api/v1/student/attendance`, {
+      const res = await authenticatedFetch('/api/v1/student/attendance', {
         headers: {
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
 
@@ -116,10 +115,9 @@ export default function StudentAttendanceScreen() {
       }
 
       // 2. Fetch Calendar Sessions
-      const calRes = await fetch(`${API_BASE_URL}/api/v1/student/attendance/calendar`, {
+      const calRes = await authenticatedFetch('/api/v1/student/attendance/calendar', {
         headers: {
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
 

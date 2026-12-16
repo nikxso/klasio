@@ -95,7 +95,7 @@ async def get_section_analytics(
 async def export_section_attendance_csv(
     teaching_assignment_id: uuid.UUID,
     report_type: str = Query("roster", pattern="^(roster|sessions)$", description="Type of report: 'roster' or 'sessions'"),
-    threshold: float = Query(75.0, ge=1.0, le=100.0, description="Configured shortage threshold percentage"),
+    threshold: Optional[float] = Query(None, ge=1.0, le=100.0, description="Configured shortage threshold percentage"),
     start_date: Optional[date] = Query(None, description="Optional start date filter"),
     end_date: Optional[date] = Query(None, description="Optional end date filter"),
     shortage_only: bool = Query(False, description="Filter roster export to students below threshold"),
@@ -109,7 +109,9 @@ async def export_section_attendance_csv(
     - Scoped strictly to assigned faculty, valid substitute, or Admin.
     - Students are strictly forbidden.
     """
-    if current_user.role != UserRole.ADMIN and threshold != 75.0:
+    inst_threshold = await get_institution_threshold(db)
+    effective_threshold = threshold if threshold is not None else inst_threshold
+    if current_user.role != UserRole.ADMIN and effective_threshold != inst_threshold:
         raise UnauthorizedRoleError("Only administrators can override institutional policy thresholds")
 
     export_service = ExportService(db)
@@ -127,7 +129,7 @@ async def export_section_attendance_csv(
             start_date=start_date,
             end_date=end_date,
             shortage_only=shortage_only,
-            threshold=threshold,
+            threshold=effective_threshold,
         )
 
     headers = {
@@ -149,7 +151,7 @@ async def export_section_attendance_csv(
 )
 async def export_overview_csv(
     academic_term_id: Optional[uuid.UUID] = Query(None, description="Filter overview to an academic term"),
-    threshold: float = Query(75.0, ge=1.0, le=100.0, description="Configured shortage threshold percentage"),
+    threshold: Optional[float] = Query(None, ge=1.0, le=100.0, description="Configured shortage threshold percentage"),
     start_date: Optional[date] = Query(None, description="Optional start date filter"),
     end_date: Optional[date] = Query(None, description="Optional end date filter"),
     current_user: User = Depends(require_faculty_or_admin),
@@ -161,14 +163,16 @@ async def export_overview_csv(
     - Faculty: scoped strictly to assigned and actively delegated offerings.
     - Students are strictly forbidden.
     """
-    if current_user.role != UserRole.ADMIN and threshold != 75.0:
+    inst_threshold = await get_institution_threshold(db)
+    effective_threshold = threshold if threshold is not None else inst_threshold
+    if current_user.role != UserRole.ADMIN and effective_threshold != inst_threshold:
         raise UnauthorizedRoleError("Only administrators can override institutional policy thresholds")
 
     export_service = ExportService(db)
     filename, streamer = await export_service.generate_overview_csv(
         current_user=current_user,
         academic_term_id=academic_term_id,
-        threshold=threshold,
+        threshold=effective_threshold,
         start_date=start_date,
         end_date=end_date,
     )

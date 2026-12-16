@@ -1,4 +1,4 @@
-import { API_BASE_URL } from '../config/api';
+import { API_BASE_URL, authenticatedFetch } from '../config/api';
 import type { CapturePhotoResult } from '../perception/contracts';
 import {
   capturePhotoFromCameraViaBridge,
@@ -36,13 +36,11 @@ export async function uploadProfilePhoto(
   base64Jpg: string,
   token?: string | null
 ): Promise<{ photo_url: string }> {
-  const url = `${API_BASE_URL}/api/v1/users/${userId}/profile-photo`;
-  const res = await fetch(url, {
+  const res = await authenticatedFetch(`/api/v1/users/${userId}/profile-photo`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ photo_base64: base64Jpg }),
   });
@@ -69,11 +67,10 @@ export async function uploadProfilePhotoFile(
     type: 'image/jpeg',
   } as any);
 
-  const res = await fetch(`${API_BASE_URL}/api/v1/users/${userId}/profile-photo`, {
+  const res = await authenticatedFetch(`/api/v1/users/${userId}/profile-photo`, {
     method: 'POST',
     headers: {
       Accept: 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: form,
   });

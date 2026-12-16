@@ -415,13 +415,14 @@ class RoleAssignmentScope(Base, TimestampMixin):
     __table_args__ = (
         CheckConstraint(
             """
-            (scope_type = 'INSTITUTION' AND campus_id IS NULL AND department_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
-            (scope_type = 'CAMPUS' AND campus_id IS NOT NULL AND department_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
-            (scope_type = 'DEPARTMENT' AND department_id IS NOT NULL AND campus_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
-            (scope_type = 'ACADEMIC_TERM' AND academic_term_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
-            (scope_type = 'CLASS_SECTION' AND class_section_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND academic_term_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
-            (scope_type = 'TEACHING_ASSIGNMENT' AND teaching_assignment_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND student_user_id IS NULL) OR
-            (scope_type = 'STUDENT' AND student_user_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL)
+            (scope_type = 'INSTITUTION' AND campus_id IS NULL AND department_id IS NULL AND program_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'CAMPUS' AND campus_id IS NOT NULL AND department_id IS NULL AND program_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'DEPARTMENT' AND department_id IS NOT NULL AND campus_id IS NULL AND program_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'PROGRAM' AND program_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'ACADEMIC_TERM' AND academic_term_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND program_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'CLASS_SECTION' AND class_section_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND program_id IS NULL AND academic_term_id IS NULL AND teaching_assignment_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'TEACHING_ASSIGNMENT' AND teaching_assignment_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND program_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND student_user_id IS NULL) OR
+            (scope_type = 'STUDENT' AND student_user_id IS NOT NULL AND campus_id IS NULL AND department_id IS NULL AND program_id IS NULL AND academic_term_id IS NULL AND class_section_id IS NULL AND teaching_assignment_id IS NULL)
             """,
             name="chk_role_scope_resource_consistency",
         ),
@@ -442,6 +443,12 @@ class RoleAssignmentScope(Base, TimestampMixin):
             ["institution_id", "department_id"],
             ["departments.institution_id", "departments.id"],
             name="fk_role_scopes_inst_department",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["institution_id", "program_id"],
+            ["programs.institution_id", "programs.id"],
+            name="fk_role_scope_program",
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
@@ -525,6 +532,7 @@ class RoleAssignmentScope(Base, TimestampMixin):
     institution = relationship("Institution", foreign_keys=[institution_id])
     campus = relationship("Campus", foreign_keys=[institution_id, campus_id])
     department = relationship("Department", foreign_keys=[institution_id, department_id])
+    program = relationship("Program", foreign_keys=[institution_id, program_id])
     academic_term = relationship("AcademicTerm", foreign_keys=[institution_id, academic_term_id])
     class_section = relationship("ClassSection", foreign_keys=[institution_id, class_section_id])
     teaching_assignment = relationship("TeachingAssignment", foreign_keys=[teaching_assignment_id])
@@ -676,6 +684,12 @@ class DelegationScope(Base, TimestampMixin):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
+            ["institution_id", "program_id"],
+            ["programs.institution_id", "programs.id"],
+            name="fk_delegation_scope_program",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
             ["institution_id", "academic_term_id"],
             ["academic_terms.institution_id", "academic_terms.id"],
             name="fk_delegation_scopes_inst_term",
@@ -749,6 +763,7 @@ class DelegationScope(Base, TimestampMixin):
     institution = relationship("Institution", foreign_keys=[institution_id])
     campus = relationship("Campus", foreign_keys=[institution_id, campus_id])
     department = relationship("Department", foreign_keys=[institution_id, department_id])
+    program = relationship("Program", foreign_keys=[institution_id, program_id])
     academic_term = relationship("AcademicTerm", foreign_keys=[institution_id, academic_term_id])
     class_section = relationship("ClassSection", foreign_keys=[institution_id, class_section_id])
     teaching_assignment = relationship("TeachingAssignment", foreign_keys=[teaching_assignment_id])

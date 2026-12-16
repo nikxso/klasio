@@ -62,17 +62,25 @@ class TimetableService:
         payload: AcademicPeriodCreate,
         institution_id: uuid.UUID = DEFAULT_INSTITUTION_ID,
     ) -> AcademicPeriod:
-        # Check duplicate period_number
+        # Check duplicate period_number (including previously soft-deleted inactive rows)
         dup_stmt = select(AcademicPeriod).where(
             and_(
                 AcademicPeriod.institution_id == institution_id,
                 AcademicPeriod.period_number == payload.period_number,
-                AcademicPeriod.is_active == True,
             )
         )
         existing = (await self.db.execute(dup_stmt)).scalar_one_or_none()
         if existing:
-            raise EligibilityError(f"Academic period number {payload.period_number} already exists")
+            if existing.is_active:
+                raise EligibilityError(f"Academic period number {payload.period_number} already exists")
+            existing.name = payload.name
+            existing.start_time = payload.start_time
+            existing.end_time = payload.end_time
+            existing.is_break = payload.is_break
+            existing.is_active = payload.is_active
+            await self.db.flush()
+            await self.db.refresh(existing)
+            return existing
 
         period = AcademicPeriod(
             institution_id=institution_id,

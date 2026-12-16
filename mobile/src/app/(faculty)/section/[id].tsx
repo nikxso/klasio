@@ -5,7 +5,7 @@ import { ScanFace, Users, ChevronLeft, AlertCircle, Cloud, CloudOff, RefreshCw, 
 
 import { Screen, Card, Button, Ring, Bar, Avatar, SectionTitle, Chip, Sheet } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { AttendanceRosterList } from '@/components/AttendanceRosterList';
 import { CachedStudent, RosterRepository } from '@/storage/rosterRepository';
 import {
@@ -103,8 +103,8 @@ export default function ClassDetailScreen() {
 
     if (token) {
       try {
-        const analyticsRes = await fetch(`${API_BASE_URL}/api/v1/analytics/assignments/${params.id}`, {
-          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+        const analyticsRes = await authenticatedFetch(`/api/v1/analytics/assignments/${params.id}`, {
+          headers: { Accept: 'application/json' },
         });
         if (analyticsRes.ok) {
           const analyticsData = await analyticsRes.json();
@@ -205,8 +205,8 @@ export default function ClassDetailScreen() {
           const token = SessionStore.getToken();
           if (token) {
             try {
-              const res = await fetch(`${API_BASE_URL}/api/v1/faculty/assignments/${params.id}/sessions`, {
-                headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+              const res = await authenticatedFetch(`/api/v1/faculty/assignments/${params.id}/sessions`, {
+                headers: { Accept: 'application/json' },
               });
               if (res.ok) {
                 const remote = await res.json();
@@ -1410,12 +1410,11 @@ export default function ClassDetailScreen() {
                       setEditMsg(null);
                       try {
                         const token = SessionStore.getToken();
-                        const res = await fetch(`${API_BASE_URL}/api/v1/faculty/students/${selectedStudent.studentUserId}`, {
+                        const res = await authenticatedFetch(`/api/v1/faculty/students/${selectedStudent.studentUserId}`, {
                           method: 'PATCH',
                           headers: {
                             'Content-Type': 'application/json',
                             Accept: 'application/json',
-                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
                           },
                           body: JSON.stringify({
                             full_name: editName,

@@ -30,7 +30,7 @@ import {
   SkeletonList,
 } from '@/components/ui/kit';
 import { Colors } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { KlasioLogo } from '@/components/ui/KlasioLogo';
 import {
   StudentRepository,
@@ -64,8 +64,8 @@ export default function StudentHomeScreen() {
     const token = SessionStore.getToken();
     if (!token) return;
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/student/enrollment/current`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      const res = await authenticatedFetch('/api/v1/student/enrollment/current', {
+        headers: { Accept: 'application/json' },
       });
       if (res.ok) {
         const enrData = await res.json();
@@ -81,8 +81,8 @@ export default function StudentHomeScreen() {
     const stored = SessionStore.getUser();
     if (!token) return;
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/student/attendance`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      const res = await authenticatedFetch('/api/v1/student/attendance', {
+        headers: { Accept: 'application/json' },
       });
       if (res.ok) {
         const liveData: StudentPersonalAttendanceResponse = await res.json();
@@ -160,8 +160,8 @@ export default function StudentHomeScreen() {
       if (token) {
         try {
           setLoading(true);
-          const res = await fetch(`${API_BASE_URL}/api/v1/student/attendance`, {
-            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          const res = await authenticatedFetch('/api/v1/student/attendance', {
+            headers: { Accept: 'application/json' },
           });
           if (res.ok) {
             const liveData: StudentPersonalAttendanceResponse = await res.json();

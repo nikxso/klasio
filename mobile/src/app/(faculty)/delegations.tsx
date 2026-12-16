@@ -31,7 +31,7 @@ import {
   AccessRestrictedView,
 } from '@/components/ui/kit';
 import { Colors, Radii, Tone } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { extractErrorMessage } from '@/utils/apiError';
 
@@ -145,7 +145,7 @@ export default function DelegationsScreen() {
 
       if (isApprover) {
         try {
-          const adminDelRes = await fetch(`${API_BASE_URL}/api/v1/admin/access-control/delegations`, { headers });
+          const adminDelRes = await authenticatedFetch('/api/v1/admin/access-control/delegations', { headers });
           if (adminDelRes.ok) {
             const adminData = await adminDelRes.json();
             if (Array.isArray(adminData)) {
@@ -156,7 +156,7 @@ export default function DelegationsScreen() {
       }
 
       try {
-        const delRes = await fetch(`${API_BASE_URL}/api/v1/faculty/delegations`, { headers });
+        const delRes = await authenticatedFetch('/api/v1/faculty/delegations', { headers });
         if (delRes.ok) {
           const dData = await delRes.json();
           if (Array.isArray(dData)) {
@@ -187,7 +187,7 @@ export default function DelegationsScreen() {
       );
 
       // 2. Teaching Assignments
-      const taRes = await fetch(`${API_BASE_URL}/api/v1/faculty/assignments`, { headers });
+      const taRes = await authenticatedFetch('/api/v1/faculty/assignments', { headers });
       if (taRes.ok) {
         const taData = await taRes.json();
         if (Array.isArray(taData)) {
@@ -204,7 +204,7 @@ export default function DelegationsScreen() {
       }
 
       // 3. Faculty Colleagues
-      const facRes = await fetch(`${API_BASE_URL}/api/v1/admin/users?role=faculty`, { headers });
+      const facRes = await authenticatedFetch('/api/v1/faculty/colleagues', { headers });
       if (facRes.ok) {
         const facData = await facRes.json();
         const currentUser = SessionStore.getUser();
@@ -240,72 +240,74 @@ export default function DelegationsScreen() {
   const canApprove = SessionStore.canApproveDelegation();
 
   const handleApproveDelegation = async (target: DelegationItem) => {
-    const token = SessionStore.getToken();
     setLoading(true);
     try {
-      let res = await fetch(
-        `${API_BASE_URL}/api/v1/admin/access-control/delegations/${target.id}/approve`,
+      let res = await authenticatedFetch(
+        `/api/v1/admin/access-control/delegations/${target.id}/approve`,
         {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({ reason: 'Approved by Department Head / Academic Authority' }),
         }
       );
       if (!res.ok) {
-        res = await fetch(
-          `${API_BASE_URL}/api/v1/faculty/delegations/${target.id}/approve`,
+        res = await authenticatedFetch(
+          `/api/v1/faculty/delegations/${target.id}/approve`,
           {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
             },
             body: JSON.stringify({ reason: 'Approved by Department Head / Academic Authority' }),
           }
         );
       }
+      if (!res.ok) {
+        const msg = await extractErrorMessage(res, 'Failed to approve delegation');
+        setErrorMessage(msg);
+      }
       await loadData();
-    } catch (e) {
-      console.warn('Approve delegation error:', e);
+    } catch (e: any) {
+      setErrorMessage(e?.message || 'Failed to approve delegation');
     } finally {
       setLoading(false);
     }
   };
 
   const handleRejectDelegation = async (target: DelegationItem) => {
-    const token = SessionStore.getToken();
     setLoading(true);
     try {
-      let res = await fetch(
-        `${API_BASE_URL}/api/v1/admin/access-control/delegations/${target.id}/revoke`,
+      let res = await authenticatedFetch(
+        `/api/v1/admin/access-control/delegations/${target.id}/revoke`,
         {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({ reason: 'Rejected by Department Head / Academic Authority' }),
         }
       );
       if (!res.ok) {
-        res = await fetch(
-          `${API_BASE_URL}/api/v1/faculty/delegations/${target.id}/revoke`,
+        res = await authenticatedFetch(
+          `/api/v1/faculty/delegations/${target.id}/revoke`,
           {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
             },
             body: JSON.stringify({ revocation_reason: 'Rejected by Department Head / Academic Authority' }),
           }
         );
       }
+      if (!res.ok) {
+        const msg = await extractErrorMessage(res, 'Failed to reject delegation');
+        setErrorMessage(msg);
+      }
       await loadData();
-    } catch (e) {
-      console.warn('Reject delegation error:', e);
+    } catch (e: any) {
+      setErrorMessage(e?.message || 'Failed to reject delegation');
     } finally {
       setLoading(false);
     }
@@ -330,13 +332,12 @@ export default function DelegationsScreen() {
     const token = SessionStore.getToken();
 
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/api/v1/faculty/assignments/${selectedAssignment.id}/delegations`,
+      const res = await authenticatedFetch(
+        `/api/v1/faculty/assignments/${selectedAssignment.id}/delegations`,
         {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({
             substitute_faculty_user_id: selectedColleague.id,
@@ -367,13 +368,12 @@ export default function DelegationsScreen() {
     const token = SessionStore.getToken();
 
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/api/v1/faculty/delegations/${revokeSheetTarget.id}/revoke`,
+      const res = await authenticatedFetch(
+        `/api/v1/faculty/delegations/${revokeSheetTarget.id}/revoke`,
         {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({
             revocation_reason: revocationReason.trim() || 'Early revocation by instructor',

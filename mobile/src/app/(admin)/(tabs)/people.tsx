@@ -33,7 +33,7 @@ import {
 
 import { Screen, Card, Chip, Avatar, Sheet, Button, AccessRestrictedView, SkeletonList } from '@/components/ui/kit';
 import { Colors, Radii } from '@/theme/tokens';
-import { API_BASE_URL } from '@/config/api';
+import { API_BASE_URL, authenticatedFetch } from '@/config/api';
 import { SessionStore } from '@/storage/sessionStore';
 import { useRouter } from 'expo-router';
 import { extractErrorMessage } from '@/utils/apiError';
@@ -194,6 +194,9 @@ export default function AdminPeopleScreen() {
   const [assignRoleTargetMembershipId, setAssignRoleTargetMembershipId] = useState('');
   const [selectedRoleTemplateId, setSelectedRoleTemplateId] = useState('');
   const [selectedScopeType, setSelectedScopeType] = useState<string>('INSTITUTION');
+  const [selectedScopeTargetId, setSelectedScopeTargetId] = useState<string>('');
+  const [allCampuses, setAllCampuses] = useState<{ id: string; code: string; name: string }[]>([]);
+  const [allDepartments, setAllDepartments] = useState<{ id: string; code: string; name: string }[]>([]);
   const [assignmentReason, setAssignmentReason] = useState('');
   const [assignRoleSubmitting, setAssignRoleSubmitting] = useState(false);
   const [assignRoleError, setAssignRoleError] = useState<string | null>(null);
@@ -260,12 +263,14 @@ export default function AdminPeopleScreen() {
     };
 
     try {
-      const [memsRes, tplsRes, unmapRes, delegRes, auditRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/v1/admin/access-control/memberships`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/access-control/role-templates`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/access-control/unmapped-accounts`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/access-control/delegations`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/access-control/audits`, { headers }),
+      const [memsRes, tplsRes, unmapRes, delegRes, auditRes, campRes, deptRes] = await Promise.all([
+        authenticatedFetch('/api/v1/admin/access-control/memberships', { headers }),
+        authenticatedFetch('/api/v1/admin/access-control/role-templates', { headers }),
+        authenticatedFetch('/api/v1/admin/access-control/unmapped-accounts', { headers }),
+        authenticatedFetch('/api/v1/admin/access-control/delegations', { headers }),
+        authenticatedFetch('/api/v1/admin/access-control/audits', { headers }),
+        authenticatedFetch('/api/v1/admin/campuses', { headers }),
+        authenticatedFetch('/api/v1/admin/departments', { headers }),
       ]);
 
       if (memsRes.ok) setMemberships(await memsRes.json());
@@ -277,6 +282,14 @@ export default function AdminPeopleScreen() {
       if (unmapRes.ok) setUnmappedAccounts(await unmapRes.json());
       if (delegRes.ok) setDelegations(await delegRes.json());
       if (auditRes.ok) setAudits(await auditRes.json());
+      if (campRes.ok) {
+        const camps = await campRes.json();
+        if (Array.isArray(camps)) setAllCampuses(camps);
+      }
+      if (deptRes.ok) {
+        const depts = await deptRes.json();
+        if (Array.isArray(depts)) setAllDepartments(depts);
+      }
     } catch (e) {
       console.warn('Error loading access control data:', e);
     } finally {
@@ -319,12 +332,10 @@ export default function AdminPeopleScreen() {
     setBulkPreviewing(true);
     setBulkEnrollError(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/enrollments/bulk-preview`, {
+      const res = await authenticatedFetch('/api/v1/admin/enrollments/bulk-preview', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           academic_term_id: sec.academic_term_id,
@@ -357,12 +368,10 @@ export default function AdminPeopleScreen() {
     setBulkExecuting(true);
     setBulkEnrollError(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/enrollments/bulk-execute`, {
+      const res = await authenticatedFetch('/api/v1/admin/enrollments/bulk-execute', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           academic_term_id: sec.academic_term_id,
@@ -406,12 +415,10 @@ export default function AdminPeopleScreen() {
     setSingleEnrolling(true);
     setBulkEnrollError(null);
     try {
-      const token = SessionStore.getToken();
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections/${bulkSectionId}/enroll`, {
+      const res = await authenticatedFetch(`/api/v1/admin/sections/${bulkSectionId}/enroll`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           institutional_id: singleStudentRoll.trim(),
@@ -442,12 +449,10 @@ export default function AdminPeopleScreen() {
     setBulkEnrollError(null);
     setBulkPreviewResult(null);
     if (allSections.length === 0) {
-      const token = SessionStore.getToken();
       try {
-        const res = await fetch(`${API_BASE_URL}/api/v1/admin/sections`, {
+        const res = await authenticatedFetch('/api/v1/admin/sections', {
           headers: {
             Accept: 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
         });
         if (res.ok) {
@@ -471,23 +476,30 @@ export default function AdminPeopleScreen() {
       setAssignRoleError('Target membership and role template are required.');
       return;
     }
+    if (selectedScopeType !== 'INSTITUTION' && !selectedScopeTargetId) {
+      setAssignRoleError(`Please select a target ${selectedScopeType.toLowerCase().replace('_', ' ')} for this scope.`);
+      return;
+    }
     setAssignRoleSubmitting(true);
     setAssignRoleError(null);
-    const token = SessionStore.getToken();
+
+    const payload: Record<string, any> = {
+      membership_id: assignRoleTargetMembershipId,
+      role_template_id: selectedRoleTemplateId,
+      scope_type: selectedScopeType,
+      reason: assignmentReason.trim() || 'Assigned via Admin Management Console',
+    };
+    if (selectedScopeType === 'CAMPUS') payload.campus_id = selectedScopeTargetId;
+    else if (selectedScopeType === 'DEPARTMENT') payload.department_id = selectedScopeTargetId;
+    else if (selectedScopeType === 'CLASS_SECTION') payload.class_section_id = selectedScopeTargetId;
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/access-control/role-assignments`, {
+      const res = await authenticatedFetch('/api/v1/admin/access-control/role-assignments', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({
-          membership_id: assignRoleTargetMembershipId,
-          role_template_id: selectedRoleTemplateId,
-          scope_type: selectedScopeType,
-          reason: assignmentReason.trim() || 'Assigned via Admin Management Console',
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (res.ok) {
@@ -496,11 +508,12 @@ export default function AdminPeopleScreen() {
         await loadAccessControlData();
         // If viewing selected membership, refresh it
         if (selectedMembership && selectedMembership.id === assignRoleTargetMembershipId) {
-          const freshMems = await (await fetch(`${API_BASE_URL}/api/v1/admin/access-control/memberships`, {
-            headers: { Authorization: `Bearer ${token}` },
-          })).json();
-          const updated = freshMems.find((m: any) => m.id === assignRoleTargetMembershipId);
-          if (updated) setSelectedMembership(updated);
+          const freshRes = await authenticatedFetch('/api/v1/admin/access-control/memberships');
+          if (freshRes.ok) {
+            const freshMems = await freshRes.json();
+            const updated = freshMems.find((m: any) => m.id === assignRoleTargetMembershipId);
+            if (updated) setSelectedMembership(updated);
+          }
         }
       } else {
         const errorMsg = await extractErrorMessage(res, 'Failed to assign role template');
@@ -514,13 +527,11 @@ export default function AdminPeopleScreen() {
   };
 
   const handleUpdateAssignmentStatus = async (assignmentId: string, newStatus: string) => {
-    const token = SessionStore.getToken();
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/access-control/role-assignments/${assignmentId}/status`, {
+      const res = await authenticatedFetch(`/api/v1/admin/access-control/role-assignments/${assignmentId}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           status: newStatus,
@@ -530,11 +541,12 @@ export default function AdminPeopleScreen() {
       if (res.ok) {
         await loadAccessControlData();
         if (selectedMembership) {
-          const freshMems = await (await fetch(`${API_BASE_URL}/api/v1/admin/access-control/memberships`, {
-            headers: { Authorization: `Bearer ${token}` },
-          })).json();
-          const updated = freshMems.find((m: any) => m.id === selectedMembership.id);
-          if (updated) setSelectedMembership(updated);
+          const freshRes = await authenticatedFetch('/api/v1/admin/access-control/memberships');
+          if (freshRes.ok) {
+            const freshMems = await freshRes.json();
+            const updated = freshMems.find((m: any) => m.id === selectedMembership.id);
+            if (updated) setSelectedMembership(updated);
+          }
         }
       }
     } catch (e) {
@@ -543,13 +555,11 @@ export default function AdminPeopleScreen() {
   };
 
   const handleApproveDelegation = async (delegationId: string) => {
-    const token = SessionStore.getToken();
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/access-control/delegations/${delegationId}/approve`, {
+      const res = await authenticatedFetch(`/api/v1/admin/access-control/delegations/${delegationId}/approve`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ reason: 'Approved by administrator' }),
       });
@@ -562,13 +572,11 @@ export default function AdminPeopleScreen() {
   };
 
   const handleRevokeDelegation = async (delegationId: string) => {
-    const token = SessionStore.getToken();
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/access-control/delegations/${delegationId}/revoke`, {
+      const res = await authenticatedFetch(`/api/v1/admin/access-control/delegations/${delegationId}/revoke`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ reason: 'Revoked by administrator' }),
       });
@@ -582,15 +590,13 @@ export default function AdminPeopleScreen() {
 
   const loadDirectory = useCallback(async () => {
     setLoading(true);
-    const token = SessionStore.getToken();
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
 
     try {
       // Always pre-load available sections so single/bulk enrollment targets are populated
-      fetch(`${API_BASE_URL}/api/v1/admin/sections`, { headers })
+      authenticatedFetch('/api/v1/admin/sections', { headers })
         .then((r) => (r.ok ? r.json() : []))
         .then((secs) => {
           if (Array.isArray(secs) && secs.length > 0) {
@@ -604,7 +610,7 @@ export default function AdminPeopleScreen() {
         await loadAccessControlData();
         return;
       }
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/users?role=${who}`, { headers });
+      const res = await authenticatedFetch(`/api/v1/admin/users?role=${who}`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
@@ -636,14 +642,12 @@ export default function AdminPeopleScreen() {
 
   // Load faculty assignments when a user is selected
   const loadFacultyAssignments = async (facultyId: string) => {
-    const token = SessionStore.getToken();
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/faculty/${facultyId}/assignments`, { headers });
+      const res = await authenticatedFetch(`/api/v1/admin/faculty/${facultyId}/assignments`, { headers });
       if (res.ok) {
         const data = await res.json();
         setFacultyAssignments(data);
@@ -653,8 +657,8 @@ export default function AdminPeopleScreen() {
 
       // Also pre-fetch sections and subjects for assignment sheet
       const [secRes, subRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/v1/admin/sections`, { headers }),
-        fetch(`${API_BASE_URL}/api/v1/admin/subjects`, { headers }),
+        authenticatedFetch('/api/v1/admin/sections', { headers }),
+        authenticatedFetch('/api/v1/admin/subjects', { headers }),
       ]);
       if (secRes.ok) {
         const secs = await secRes.json();
@@ -701,15 +705,12 @@ export default function AdminPeopleScreen() {
     }
     setEditUserSubmitting(true);
     setEditUserError(null);
-    const token = SessionStore.getToken();
-
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${selectedUser.id}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/users/${selectedUser.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           full_name: editUserName.trim(),
@@ -754,14 +755,10 @@ export default function AdminPeopleScreen() {
         text: hardDelete ? 'Delete Permanently' : 'Deactivate',
         style: 'destructive',
         onPress: async () => {
-          const token = SessionStore.getToken();
           try {
-            const url = `${API_BASE_URL}/api/v1/admin/users/${selectedUser.id}${hardDelete ? '?hard_delete=true' : ''}`;
-            const res = await fetch(url, {
+            const url = `/api/v1/admin/users/${selectedUser.id}${hardDelete ? '?hard_delete=true' : ''}`;
+            const res = await authenticatedFetch(url, {
               method: 'DELETE',
-              headers: {
-                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-              },
             });
             if (res.ok) {
               const resData = await res.json();
@@ -791,13 +788,9 @@ export default function AdminPeopleScreen() {
           text: 'Remove',
           style: 'destructive',
           onPress: async () => {
-            const token = SessionStore.getToken();
             try {
-              const res = await fetch(`${API_BASE_URL}/api/v1/admin/assignments/${assignmentId}`, {
+              const res = await authenticatedFetch(`/api/v1/admin/assignments/${assignmentId}`, {
                 method: 'DELETE',
-                headers: {
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                },
               });
               if (res.ok) {
                 if (selectedUser) {
@@ -825,13 +818,11 @@ export default function AdminPeopleScreen() {
     setUserSubmitting(true);
     setUserError(null);
 
-    const token = SessionStore.getToken();
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/users`, {
+      const res = await authenticatedFetch('/api/v1/admin/users', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           full_name: newFullName.trim(),
@@ -864,14 +855,11 @@ export default function AdminPeopleScreen() {
   const handleUpdateRole = async (targetRole: 'STUDENT' | 'FACULTY' | 'ADMIN') => {
     if (!selectedUser) return;
     setRoleUpdating(true);
-    const token = SessionStore.getToken();
-
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${selectedUser.id}/role`, {
+      const res = await authenticatedFetch(`/api/v1/admin/users/${selectedUser.id}/role`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ role: targetRole }),
       });
@@ -901,15 +889,12 @@ export default function AdminPeopleScreen() {
     if (!selectedUser || !roleToGrant) return;
     setGrantingRole(true);
     setGrantRoleError(null);
-    const token = SessionStore.getToken();
-
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${selectedUser.id}/roles`, {
+      const res = await authenticatedFetch(`/api/v1/admin/users/${selectedUser.id}/roles`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           role_code: roleToGrant,
@@ -952,14 +937,11 @@ export default function AdminPeopleScreen() {
   const handleRevokeUserRole = async (roleCode: string) => {
     if (!selectedUser) return;
     setRoleUpdating(true);
-    const token = SessionStore.getToken();
-
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/users/${selectedUser.id}/roles/${roleCode}`, {
+      const res = await authenticatedFetch(`/api/v1/admin/users/${selectedUser.id}/roles/${roleCode}`, {
         method: 'DELETE',
         headers: {
           Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
 
@@ -996,14 +978,11 @@ export default function AdminPeopleScreen() {
       setAssigning(false);
       return;
     }
-    const token = SessionStore.getToken();
-
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/admin/assignments`, {
+      const res = await authenticatedFetch('/api/v1/admin/assignments', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           faculty_user_id: selectedUser.id,
@@ -1947,11 +1926,17 @@ export default function AdminPeopleScreen() {
         </ScrollView>
 
         <Text style={styles.inputLabel}>Scope Hierarchy</Text>
-        <View style={{ flexDirection: 'row', gap: 8, marginBottom: 16 }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 16 }}>
           {(['INSTITUTION', 'CAMPUS', 'DEPARTMENT', 'CLASS_SECTION'] as const).map((st) => (
             <Pressable
               key={st}
-              onPress={() => setSelectedScopeType(st)}
+              onPress={() => {
+                setSelectedScopeType(st);
+                if (st === 'CAMPUS') setSelectedScopeTargetId(allCampuses[0]?.id || '');
+                else if (st === 'DEPARTMENT') setSelectedScopeTargetId(allDepartments[0]?.id || '');
+                else if (st === 'CLASS_SECTION') setSelectedScopeTargetId(allSections[0]?.id || '');
+                else setSelectedScopeTargetId('');
+              }}
               style={[
                 styles.roleAssignBtn,
                 selectedScopeType === st && styles.roleAssignBtnActive,
@@ -1968,6 +1953,49 @@ export default function AdminPeopleScreen() {
             </Pressable>
           ))}
         </View>
+
+        {selectedScopeType !== 'INSTITUTION' && (() => {
+          const targetOptions =
+            selectedScopeType === 'CAMPUS'
+              ? allCampuses.map((c) => ({ id: c.id, label: `${c.code} · ${c.name}` }))
+              : selectedScopeType === 'DEPARTMENT'
+              ? allDepartments.map((d) => ({ id: d.id, label: `${d.code} · ${d.name}` }))
+              : allSections.map((s) => ({ id: s.id, label: s.section_code }));
+          return (
+            <>
+              <Text style={styles.inputLabel}>Target {selectedScopeType.replace('_', ' ')}</Text>
+              {targetOptions.length > 0 ? (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 16 }}>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {targetOptions.map((opt) => (
+                      <Pressable
+                        key={opt.id}
+                        onPress={() => setSelectedScopeTargetId(opt.id)}
+                        style={[
+                          styles.pickerChip,
+                          selectedScopeTargetId === opt.id && styles.pickerChipActive,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.pickerChipText,
+                            selectedScopeTargetId === opt.id && styles.pickerChipTextActive,
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </ScrollView>
+              ) : (
+                <Text style={{ fontSize: 12, color: Colors.soft, marginBottom: 16 }}>
+                  No {selectedScopeType.toLowerCase().replace('_', ' ')} items available.
+                </Text>
+              )}
+            </>
+          );
+        })()}
 
         <Text style={styles.inputLabel}>Assignment Reason / Justification</Text>
         <TextInput

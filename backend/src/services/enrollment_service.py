@@ -37,7 +37,16 @@ from src.schemas.enrollment import (
     StudentWeeklyTrendPoint,
 )
 from src.core.security import get_password_hash
-from src.models.access_control import InstitutionMembership, MembershipStatus, DEFAULT_INSTITUTION_ID
+from src.models.access_control import (
+    AssignmentStatus,
+    DEFAULT_INSTITUTION_ID,
+    InstitutionMembership,
+    MembershipStatus,
+    RoleAssignment,
+    RoleAssignmentScope,
+    RoleScopeType,
+    RoleTemplate,
+)
 from src.services.analytics_service import (
     calculate_recovery_classes,
     calculate_can_miss_classes,
@@ -878,6 +887,38 @@ class EnrollmentService:
                     )
                     self.db.add(mem)
                     await self.db.flush()
+
+                # Seed scoped STUDENT role assignment if template is available
+                stu_tpl = (
+                    await self.db.execute(select(RoleTemplate).where(RoleTemplate.code == "STUDENT"))
+                ).scalar_one_or_none()
+                if stu_tpl:
+                    existing_ra = (
+                        await self.db.execute(
+                            select(RoleAssignment).where(
+                                RoleAssignment.membership_id == mem.id,
+                                RoleAssignment.role_template_id == stu_tpl.id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if not existing_ra:
+                        ra = RoleAssignment(
+                            institution_id=target_inst_id,
+                            membership_id=mem.id,
+                            role_template_id=stu_tpl.id,
+                            status=AssignmentStatus.ACTIVE,
+                            reason="Initial STUDENT role assignment on enrollment",
+                        )
+                        self.db.add(ra)
+                        await self.db.flush()
+                        self.db.add(
+                            RoleAssignmentScope(
+                                role_assignment_id=ra.id,
+                                institution_id=target_inst_id,
+                                scope_type=RoleScopeType.INSTITUTION,
+                            )
+                        )
+                        await self.db.flush()
 
             # 2. Create StudentEnrollment
             enrollment = StudentEnrollment(

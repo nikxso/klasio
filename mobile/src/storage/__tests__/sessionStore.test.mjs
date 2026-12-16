@@ -313,4 +313,56 @@ describe('SessionStore IAC v1', () => {
     assert.equal(await SessionStore.hasPendingSync('user-a'), 1);
     SessionStore.setDatabase(null);
   });
+
+  it('retains refreshToken and restores expired session on initFromStorage', async () => {
+    const db = createInMemoryDb();
+    SessionStore.setDatabase(db);
+
+    await SessionStore.setSession({
+      token: 'expired-jwt',
+      refreshToken: 'valid-refresh-token',
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      user: {
+        id: 'user-exp',
+        institutionalId: 'FAC-EXP',
+        email: 'exp@klasio.edu',
+        fullName: 'Expired User',
+        role: 'FACULTY',
+        permissions: ['attendance.session.start'],
+      },
+    });
+
+    SessionStore.resetMemoryForTesting();
+    const restored = await SessionStore.initFromStorage();
+
+    assert.ok(restored, 'Expired session with refresh token must still restore');
+    assert.equal(SessionStore.getRefreshToken(), 'valid-refresh-token');
+    assert.equal(SessionStore.getUser()?.id, 'user-exp');
+    assert.equal(SessionStore.canManageAcademics(), false);
+    SessionStore.setDatabase(null);
+  });
+
+  it('clears expired session on initFromStorage when no refreshToken exists', async () => {
+    const db = createInMemoryDb();
+    SessionStore.setDatabase(db);
+
+    await SessionStore.setSession({
+      token: 'expired-jwt-no-refresh',
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      user: {
+        id: 'user-noref',
+        institutionalId: 'STU-1',
+        email: 'noref@klasio.edu',
+        fullName: 'No Refresh User',
+        role: 'STUDENT',
+      },
+    });
+
+    SessionStore.resetMemoryForTesting();
+    const restored = await SessionStore.initFromStorage();
+
+    assert.equal(restored, null);
+    assert.equal(SessionStore.getUser(), null);
+    SessionStore.setDatabase(null);
+  });
 });
