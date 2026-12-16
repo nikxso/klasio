@@ -251,7 +251,7 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
 
   // Perception modules & state
   const [activeDetector, setActiveDetector] = useState<'YuNet' | 'YuNet-InMemory'>('YuNet-InMemory');
-  const [analysisPreference, setAnalysisPreference] = useState<'STANDARD_640' | 'LIGHTWEIGHT_320'>('LIGHTWEIGHT_320');
+  const [analysisPreference, setAnalysisPreference] = useState<'STANDARD_640' | 'LIGHTWEIGHT_320'>('STANDARD_640');
   const [detectedFaces, setDetectedFaces] = useState<DetectedFaceBox[]>([]);
   const [detectionLatencyMs, setDetectionLatencyMs] = useState<number>(0);
   const [detectionCadenceFps, setDetectionCadenceFps] = useState<number>(0);
@@ -663,7 +663,8 @@ export function useCameraDetection(options: UseCameraDetectionOptions) {
               // used during existing front-camera enrollment. Mirror rear frames to match it.
               directDetector.setMirrorInputHorizontally(cameraPosition === 'back' && mirrorRearInputDebug);
             }
-            directDetector.setInferenceSize(analysisPreference === 'LIGHTWEIGHT_320' ? 320 : 640);
+            // yunet_2023mar.onnx declares static [1, 3, 640, 640] tensor dimensions on Android and iOS
+            directDetector.setInferenceSize(640);
 
             const rawFrame: RawFrame = {
               width: viewfinderLayout.width,

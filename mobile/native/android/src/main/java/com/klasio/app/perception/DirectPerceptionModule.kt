@@ -621,10 +621,8 @@ class DirectPerceptionModule(private val reactContext: ReactApplicationContext) 
         val mirrorInputHorizontally = options?.let {
             it.hasKey("mirrorInputHorizontally") && it.getBoolean("mirrorInputHorizontally")
         } ?: false
-        val requestedTargetDim = options?.let {
-            if (it.hasKey("targetSize")) it.getInt("targetSize") else 640
-        } ?: 640
-        val targetDim = if (requestedTargetDim == 320) 320 else 640
+        // yunet_2023mar.onnx declares static [1, 3, 640, 640] input shape; force 640 so ONNX inference never receives 320.
+        val targetDim = 640
 
         scope.launch {
             try {

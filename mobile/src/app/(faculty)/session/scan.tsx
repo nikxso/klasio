@@ -507,25 +507,33 @@ export default function FacultyScanningScreen() {
               <View style={styles.diagRow}>
                 <Text style={styles.diagLabel}>Analysis Resolution:</Text>
                 <View style={styles.pillGroup}>
-                  {(['STANDARD_640', 'LIGHTWEIGHT_320'] as const).map((pref) => (
-                    <TouchableOpacity
-                      key={pref}
-                      style={[
-                        styles.diagPill,
-                        analysisPreference === pref && styles.diagPillActive,
-                      ]}
-                      onPress={() => setAnalysisPreference(pref)}
-                    >
-                      <Text
-                        style={[
-                          styles.diagPillText,
-                          analysisPreference === pref && styles.diagPillTextActive,
-                        ]}
-                      >
-                        {pref === 'STANDARD_640' ? '640×640 (Std)' : '320×320 (Fast)'}
+                  {activeDetector === 'YuNet-InMemory' ? (
+                    <View style={[styles.diagPill, styles.diagPillActive]}>
+                      <Text style={[styles.diagPillText, styles.diagPillTextActive]}>
+                        640×640 (On-Device Fixed)
                       </Text>
-                    </TouchableOpacity>
-                  ))}
+                    </View>
+                  ) : (
+                    (['STANDARD_640', 'LIGHTWEIGHT_320'] as const).map((pref) => (
+                      <TouchableOpacity
+                        key={pref}
+                        style={[
+                          styles.diagPill,
+                          analysisPreference === pref && styles.diagPillActive,
+                        ]}
+                        onPress={() => setAnalysisPreference(pref)}
+                      >
+                        <Text
+                          style={[
+                            styles.diagPillText,
+                            analysisPreference === pref && styles.diagPillTextActive,
+                          ]}
+                        >
+                          {pref === 'STANDARD_640' ? '640×640 (Std)' : '320×320 (Fast)'}
+                        </Text>
+                      </TouchableOpacity>
+                    ))
+                  )}
                 </View>
               </View>
 
