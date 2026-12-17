@@ -30,10 +30,11 @@ router = APIRouter(
 )
 
 # Determine updates root directory
+BUILTIN_UPDATES_DIR = Path(__file__).resolve().parent.parent.parent / "static" / "updates"
 UPDATES_DIR = Path(
     os.getenv(
         "UPDATES_DIR",
-        str(Path(__file__).resolve().parent.parent.parent / "static" / "updates"),
+        str(BUILTIN_UPDATES_DIR),
     )
 )
 try:
@@ -41,6 +42,63 @@ try:
 except (PermissionError, OSError):
     UPDATES_DIR = Path("/tmp/updates")
     UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def sync_builtin_updates_if_changed(
+    builtin_dir: Path = BUILTIN_UPDATES_DIR,
+    target_dir: Path = UPDATES_DIR,
+) -> bool:
+    """Sync Git-baked static updates into target_dir when a new builtin bundle ships.
+
+    Tracks the last synced builtin bundle identifier in a marker file so direct
+    /api/v1/updates/publish hotfixes survive container restarts until a newer
+    Git-baked bundle replaces them.
+    """
+    if builtin_dir.resolve() == target_dir.resolve():
+        return False
+
+    builtin_meta_file = builtin_dir / "metadata.json"
+    if not builtin_meta_file.exists():
+        return False
+
+    try:
+        builtin_meta = json.loads(builtin_meta_file.read_text(encoding="utf-8"))
+        builtin_bundle = (
+            builtin_meta.get("fileMetadata", {}).get("android", {}).get("bundle")
+            or builtin_meta_file.read_text(encoding="utf-8")
+        )
+    except Exception:
+        return False
+
+    marker_file = target_dir / ".builtin_bundle_version"
+    last_synced = marker_file.read_text(encoding="utf-8").strip() if marker_file.exists() else None
+    if last_synced == builtin_bundle and (target_dir / "metadata.json").exists():
+        return False
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for existing in list(target_dir.iterdir()):
+        if existing.name == ".builtin_bundle_version":
+            continue
+        if existing.is_dir():
+            shutil.rmtree(existing)
+        else:
+            existing.unlink()
+
+    for item in builtin_dir.iterdir():
+        dest = target_dir / item.name
+        if item.is_dir():
+            shutil.copytree(item, dest)
+        else:
+            shutil.copy2(item, dest)
+
+    marker_file.write_text(str(builtin_bundle), encoding="utf-8")
+    return True
+
+
+try:
+    sync_builtin_updates_if_changed()
+except (PermissionError, OSError):
+    pass
 
 
 def get_updates_base_url(request: Request) -> str:
