@@ -422,54 +422,82 @@ async def refresh_session(
 async def logout(
     payload: Optional[LogoutRequest] = None,
     auth_header: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """Immediately revoke the caller's active JWT (by jti) and associated refresh token(s)."""
+    """Immediately revoke the caller's JWT (by jti) and associated refresh token(s).
+
+    Accepts an expired-but-validly-signed Bearer JWT or an owned refresh_token so
+    clients signing out after idle expiry still revoke server-side refresh tokens.
+    """
     now = datetime.now(timezone.utc)
     jti: Optional[str] = None
     exp_dt = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    target_user_id: Optional[uuid.UUID] = None
 
     if auth_header:
-        claims = decode_access_token(auth_header.credentials)
+        claims = decode_access_token(auth_header.credentials, verify_exp=False)
+        try:
+            target_user_id = uuid.UUID(claims["sub"])
+        except (ValueError, TypeError) as e:
+            raise AuthenticationError("Invalid user UUID in token subject") from e
+
+        user = (await db.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
+        if not user:
+            raise AuthenticationError("User associated with token does not exist")
+
+        token_tv = claims.get("tv")
+        if token_tv is not None and token_tv != user.token_version:
+            raise AuthenticationError("Access token has been invalidated", {"error": "token_invalidated"})
+
         jti = claims.get("jti")
         if "exp" in claims:
             exp_dt = datetime.fromtimestamp(int(claims["exp"]), tz=timezone.utc)
 
-    if jti:
-        existing_revoked = (
-            await db.execute(select(RevokedToken).where(RevokedToken.jti == str(jti)))
-        ).scalar_one_or_none()
-        if not existing_revoked:
-            db.add(
-                RevokedToken(
-                    jti=str(jti),
-                    user_id=current_user.id,
-                    expires_at=exp_dt,
-                    revoked_at=now,
+        if jti:
+            existing_revoked = (
+                await db.execute(select(RevokedToken).where(RevokedToken.jti == str(jti)))
+            ).scalar_one_or_none()
+            if not existing_revoked:
+                db.add(
+                    RevokedToken(
+                        jti=str(jti),
+                        user_id=user.id,
+                        expires_at=exp_dt,
+                        revoked_at=now,
+                    )
                 )
+            await db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.user_id == user.id,
+                    RefreshToken.jti == str(jti),
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
             )
-        await db.execute(
-            update(RefreshToken)
-            .where(
-                RefreshToken.user_id == current_user.id,
-                RefreshToken.jti == str(jti),
-                RefreshToken.revoked_at.is_(None),
-            )
-            .values(revoked_at=now)
-        )
 
-    if payload and payload.refresh_token:
-        rt_hash = hash_refresh_token(payload.refresh_token)
-        await db.execute(
-            update(RefreshToken)
-            .where(
-                RefreshToken.user_id == current_user.id,
-                RefreshToken.token_hash == rt_hash,
-                RefreshToken.revoked_at.is_(None),
+        if payload and payload.refresh_token:
+            rt_hash = hash_refresh_token(payload.refresh_token)
+            await db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.user_id == user.id,
+                    RefreshToken.token_hash == rt_hash,
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
             )
-            .values(revoked_at=now)
-        )
+    elif payload and payload.refresh_token:
+        rt_hash = hash_refresh_token(payload.refresh_token)
+        rt = (
+            await db.execute(select(RefreshToken).where(RefreshToken.token_hash == rt_hash))
+        ).scalar_one_or_none()
+        if not rt:
+            raise AuthenticationError("Invalid refresh token", {"error": "invalid_refresh_token"})
+        if rt.revoked_at is None:
+            rt.revoked_at = now
+    else:
+        raise AuthenticationError("Authorization header missing", {"header": "Authorization"})
 
     await db.flush()
     return {"message": "Successfully logged out"}

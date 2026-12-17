@@ -3,8 +3,10 @@ import { Tabs } from 'expo-router';
 import { Home, Users, GraduationCap, Settings } from 'lucide-react-native';
 import { FigmaBottomTabBar } from '@/navigation/FigmaBottomTabBar';
 import { SessionStore } from '@/storage/sessionStore';
+import { useSession } from '@/hooks/useSession';
 
 export default function AdminTabsLayout() {
+  useSession();
   const isInstitutionalAdmin =
     SessionStore.canManageSettings() ||
     SessionStore.hasAnyRole([

@@ -4,8 +4,10 @@ import { Home, BookOpen, BarChart3, User, ScanFace } from 'lucide-react-native';
 import { FigmaBottomTabBar } from '@/navigation/FigmaBottomTabBar';
 import { Colors } from '@/theme/tokens';
 import { SessionStore } from '@/storage/sessionStore';
+import { useSession } from '@/hooks/useSession';
 
 export default function FacultyTabsLayout() {
+  useSession();
   const router = useRouter();
   const canScan = SessionStore.canScanAttendance();
   const canClasses = SessionStore.canViewClasses();

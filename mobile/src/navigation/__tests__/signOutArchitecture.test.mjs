@@ -349,8 +349,19 @@ describe('Sign-Out Architecture & Redirection Integrity Contract', () => {
     );
 
     const rootLayoutSrc = readFileSync(join(rootDir, 'app/_layout.tsx'), 'utf-8');
-    assert.equal(rootLayoutSrc.includes('AuthNavigationGuard'), true);
+    assert.equal(rootLayoutSrc.includes("router.replace('/'"), false, 'Root layout must not use ambiguous router.replace("/") for logout');
+    assert.equal(rootLayoutSrc.includes('Stack.Protected'), true, 'Root layout must use Stack.Protected for auth route gating');
+    assert.equal(rootLayoutSrc.includes('guard={isAuthenticated}'), true, 'Root layout must guard protected routes with isAuthenticated');
     assert.equal(rootLayoutSrc.includes('LogBox.ignoreAllLogs(true)'), false);
+
+    const indexSrcFull = readFileSync(join(rootDir, 'app/index.tsx'), 'utf-8');
+    assert.equal(indexSrcFull.includes('useSession'), true, 'LoginScreen must use reactive useSession() hook for post-auth navigation');
+
+    const facultyTabsSrc = readFileSync(join(rootDir, 'app/(faculty)/(tabs)/_layout.tsx'), 'utf-8');
+    assert.equal(facultyTabsSrc.includes('useSession'), true, 'FacultyTabsLayout must subscribe to useSession()');
+
+    const adminTabsSrc = readFileSync(join(rootDir, 'app/(admin)/(tabs)/_layout.tsx'), 'utf-8');
+    assert.equal(adminTabsSrc.includes('useSession'), true, 'AdminTabsLayout must subscribe to useSession()');
 
     for (const relPath of [
       'app/(faculty)/(tabs)/profile.tsx',
@@ -368,6 +379,54 @@ describe('Sign-Out Architecture & Redirection Integrity Contract', () => {
         true,
         `${relPath} must await requestAnimationFrame after closing modal`
       );
+    }
+  });
+
+  test('13. Stack.Protected routeNames change synchronously resets protected stacks to root index', async () => {
+    const Module = await import('node:module');
+    const origLoad = Module.default._load;
+    const rnStub = {
+      Platform: { OS: 'android', select: (o) => o.android || o.default },
+      I18nManager: { getConstants: () => ({ isRTL: false }) },
+    };
+    Module.default._load = function (req, parent, isMain) {
+      if (req === 'react-native') return rnStub;
+      if (req === 'expo-modules-core') return { Platform: rnStub.Platform };
+      return origLoad.apply(this, arguments);
+    };
+
+    try {
+      const { createRequire } = await import('node:module');
+      const req = createRequire(import.meta.url);
+      const { StackRouter } = req('../../../node_modules/expo-router/build/react-navigation/routers');
+      const router = StackRouter({ initialRouteName: 'index' });
+
+      const authedRouteNames = ['index', '(faculty)', '(student)', '(admin)', 'notifications/index', 'lab/perception'];
+      const paramList = Object.fromEntries(authedRouteNames.map((n) => [n, undefined]));
+
+      for (const protectedRoute of ['(faculty)', '(student)', '(admin)', 'notifications/index']) {
+        const activeState = {
+          stale: false,
+          type: 'stack',
+          key: 'stack-root',
+          index: 0,
+          routeNames: authedRouteNames,
+          routes: [{ key: `${protectedRoute}-1`, name: protectedRoute }],
+          preloadedRoutes: [],
+        };
+
+        const nextState = router.getStateForRouteNamesChange(activeState, {
+          routeNames: ['index'],
+          routeParamList: paramList,
+          routeKeyChanges: [],
+        });
+
+        assert.equal(nextState.routes.length, 1);
+        assert.equal(nextState.routes[0].name, 'index', `Leaving ${protectedRoute} must reset root stack to login index`);
+        assert.equal(nextState.index, 0);
+      }
+    } finally {
+      Module.default._load = origLoad;
     }
   });
 });

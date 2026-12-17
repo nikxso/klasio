@@ -420,3 +420,58 @@ async def test_logout_revokes_jwt_immediately_and_admin_alias_removed(
         json={"refresh_token": new_refresh},
     )
     assert refresh_after.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_refresh_token_when_access_token_expired(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+):
+    """Logout must still revoke the refresh token when the caller's access token has expired."""
+    from datetime import timedelta
+    from src.core.security import create_access_token
+
+    inst_id = uuid.UUID(DEFAULT_INSTITUTION_ID)
+    fac_user = User(
+        institutional_id="fac_expired_logout",
+        email="fac_expired_logout@inst.edu",
+        password_hash=get_password_hash("FacPass123!"),
+        full_name="Expired Token Faculty",
+        role=UserRole.FACULTY,
+        account_status=AccountStatus.ACTIVE,
+    )
+    db_session.add(fac_user)
+    await db_session.flush()
+    await _grant_role(db_session, fac_user, inst_id, "FACULTY")
+
+    login_resp = await async_client.post(
+        "/api/v1/auth/login",
+        json={"username": "fac_expired_logout", "password": "FacPass123!"},
+    )
+    assert login_resp.status_code == 200
+    refresh_token = login_resp.json()["refresh_token"]
+
+    expired_jwt = create_access_token(
+        subject=str(fac_user.id),
+        role=fac_user.role.value,
+        institutional_id=fac_user.institutional_id,
+        expires_delta=timedelta(seconds=-30),
+        token_version=fac_user.token_version,
+    )
+
+    logout_resp = await async_client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": refresh_token},
+        headers={"Authorization": f"Bearer {expired_jwt}"},
+    )
+    assert logout_resp.status_code == 200
+
+    refresh_after = await async_client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert refresh_after.status_code == 401
+
+    # Unauthenticated logout with no valid/expired JWT and no refresh token must still be rejected
+    anon_resp = await async_client.post("/api/v1/auth/logout", json={})
+    assert anon_resp.status_code == 401

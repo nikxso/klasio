@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Redirect, Stack, useRootNavigationState, useRouter, useSegments } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -32,33 +32,6 @@ import {
 } from '@/services/notificationAlertService';
 import { resolvePerceptionReadiness } from '@/services/nativePerceptionBridge';
 import type { PerceptionReadinessStatus } from '@/perception/contracts';
-
-const PROTECTED_TOP_SEGMENTS = new Set(['(faculty)', '(student)', '(admin)', 'notifications', 'lab']);
-
-function AuthNavigationGuard() {
-  const { isAuthenticated, isLoaded } = useSession();
-  const segments = useSegments();
-  const rootNavigationState = useRootNavigationState();
-  const router = useRouter();
-  const redirectingRef = useRef(false);
-
-  const topSegment = segments[0] as string | undefined;
-  useEffect(() => {
-    if (!isLoaded || !rootNavigationState?.key) return;
-
-    const mustLeaveProtectedRoute =
-      !isAuthenticated && topSegment != null && PROTECTED_TOP_SEGMENTS.has(topSegment);
-
-    if (mustLeaveProtectedRoute && !redirectingRef.current) {
-      redirectingRef.current = true;
-      router.replace('/' as any);
-    } else if (!mustLeaveProtectedRoute) {
-      redirectingRef.current = false;
-    }
-  }, [isAuthenticated, isLoaded, rootNavigationState?.key, topSegment, router]);
-
-  return null;
-}
 
 function UnsupportedDeviceScreen({ readiness }: { readiness: PerceptionReadinessStatus }) {
   return (
@@ -279,6 +252,7 @@ function GlobalNotificationHUD() {
 }
 
 export default function RootLayout() {
+  const { isAuthenticated } = useSession();
   const [fontsLoaded] = useFonts({
     'ChangaOne-Regular': require('../../assets/fonts/ChangaOne-Regular.ttf'),
   });
@@ -305,7 +279,6 @@ export default function RootLayout() {
   return (
     <SafeAreaProvider>
       <StatusBar style="dark" />
-      <AuthNavigationGuard />
       <Stack
         screenOptions={{
           headerShown: false,
@@ -314,10 +287,13 @@ export default function RootLayout() {
         }}
       >
         <Stack.Screen name="index" options={{ headerShown: false }} />
-        <Stack.Screen name="(faculty)" options={{ headerShown: false }} />
-        <Stack.Screen name="(student)" options={{ headerShown: false }} />
-        <Stack.Screen name="(admin)" options={{ headerShown: false }} />
-        <Stack.Screen name="notifications/index" options={{ headerShown: false }} />
+        <Stack.Protected guard={isAuthenticated}>
+          <Stack.Screen name="(faculty)" options={{ headerShown: false }} />
+          <Stack.Screen name="(student)" options={{ headerShown: false }} />
+          <Stack.Screen name="(admin)" options={{ headerShown: false }} />
+          <Stack.Screen name="notifications/index" options={{ headerShown: false }} />
+          <Stack.Screen name="lab/perception" options={{ headerShown: false }} />
+        </Stack.Protected>
       </Stack>
       <GlobalUpdateBanner />
       <GlobalNotificationHUD />

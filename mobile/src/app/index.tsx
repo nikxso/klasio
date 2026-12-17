@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -26,6 +26,7 @@ import { KlasioLogo } from '@/components/ui/KlasioLogo';
 import { Brand } from '@/constants/brand';
 import { API_BASE_URL } from '@/config/api';
 import { RoleAssignmentInfo, SessionStore } from '@/storage/sessionStore';
+import { useSession } from '@/hooks/useSession';
 
 export function resolveTargetRoute(user?: { permissions?: string[]; role?: string } | null): string {
   const role = user?.role ? user.role.toUpperCase() : '';
@@ -64,51 +65,36 @@ export function resolveTargetRoute(user?: { permissions?: string[]; role?: strin
 export default function LoginScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const [checkingSession, setCheckingSession] = useState(true);
+  const { isAuthenticated, isLoaded, user } = useSession();
+  const [checkingSession, setCheckingSession] = useState(
+    () => !SessionStore.isInitialized() || Boolean(SessionStore.getSession()?.token && SessionStore.getSession()?.user)
+  );
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const navigatedRef = useRef(false);
 
   useEffect(() => {
-    let isMounted = true;
-    async function checkExistingSession() {
-      try {
-        const session = SessionStore.isInitialized()
-          ? SessionStore.getSession()
-          : await SessionStore.initFromStorage();
-        if (session?.user && session?.token && isMounted) {
-          const targetRoute = resolveTargetRoute(session.user);
-          router.replace(targetRoute as any);
-          return;
-        }
-      } catch (err) {
-        console.warn('[AUTH] Error checking existing session on launch:', err);
-      } finally {
-        if (isMounted) {
-          setCheckingSession(false);
-        }
+    if (!isLoaded) return;
+
+    if (isAuthenticated && user) {
+      if (!navigatedRef.current) {
+        navigatedRef.current = true;
+        const targetRoute = resolveTargetRoute(user);
+        router.replace(targetRoute as any);
       }
+      return;
     }
-    checkExistingSession();
-    return () => {
-      isMounted = false;
-    };
-  }, []);
 
-  useEffect(() => {
-    const unsub = SessionStore.subscribe((session) => {
-      if (!session) {
-        setCheckingSession(false);
-        setIdentifier('');
-        setPassword('');
-        setAuthError(null);
-        setLoading(false);
-      }
-    });
-    return unsub;
-  }, []);
+    navigatedRef.current = false;
+    setCheckingSession(false);
+    setIdentifier('');
+    setPassword('');
+    setAuthError(null);
+    setLoading(false);
+  }, [isLoaded, isAuthenticated, user, router]);
 
   const handleSignIn = async () => {
     if (!identifier.trim()) {
@@ -168,8 +154,6 @@ export default function LoginScreen() {
           user: authUser,
         });
         setLoading(false);
-        const targetRoute = resolveTargetRoute(authUser);
-        router.replace(targetRoute as any);
         return;
       } else {
         let errMsg = res.status >= 500
